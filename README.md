@@ -1,5 +1,9 @@
 # mcap_robotics
 
+<!-- blood-libs:install:start -->
+> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/mcap-robotics@v0.1.0 --name mcap_robotics` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
+<!-- blood-libs:install:end -->
+
 Pure Blood (`v0.0.26`) zero-allocation binary codec for **Foxglove MCAP v0** robotics, ROS2, and
 autonomous sensor-log containers (`application/vnd.mcap`).
 
@@ -75,6 +79,27 @@ blood lint
 blood test --engine vm
 blood test --engine native
 ```
+
+<!-- blood-libs:benchmarks:start -->
+## Benchmarks (Blood `v0.0.26` / pkg `v0.1.0` vs Rust `1.101`)
+
+Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `mcap` 0.26.0 + `enumset` 1.0.11 using identical fixtures, identical FNV-1a 64-bit output checksums (`2103340289359018158`), ABBA interleaving, and `5×` liveness gates. Full harness and all 189 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
+
+**Workload:** 181-mcap-robotics Benchmark Workload (Foxglove MCAP v0 Robotics / ROS2 Sensor-Log Container)
+
+| Metric | Blood `v0.0.26` (`0 unsafe`) | Rust `1.101` (`lto=fat`) | Comparison |
+|---|---:|---:|---|
+| **Native x86_64 speed** (median, 15 ABBA) | 0.273 ms/call | 0.247 ms/call | Rust 1.11× faster |
+| **Native Peak RSS** (`/usr/bin/time -v`) | 1880 KiB | 2180 KiB | -14% |
+| **Native ELF binary** (stripped release) | 158.5 KiB | 410.2 KiB | -61% |
+| **Release build time** (cold) | 1.6s | 14.0s | 8.8× faster Blood build |
+| **WASM32 speed** (Node V8, 0 host imports) | 0.288 ms/call | 0.374 ms/call | **Blood 1.30× faster** |
+| **WASM32 `speed` size** (raw / `gzip -9 -n`) | 17.5 KiB / **9.6 KiB** | 139.3 KiB / 61.2 KiB | -84% gzip |
+| **WASM32 `size + wasm-opt -Oz`** (raw / gz) | 14.2 KiB / **9.4 KiB** | 118.2 KiB / 58.6 KiB | -84% gzip |
+| **Native LLVM test suite** (`--engine native`) | `ok listed=0 picked=20 executed=20 passed=20 failed=0 skipped=0 refused=0` (1.00s) | — | 0 failed, 0 refused |
+
+> **Honest note:** Rust leads **1.11×** natively (`0.273 ms` vs `0.247 ms`) and **Blood is 1.30× faster in WASM32** (-84% `Oz` gz), with `0 unsafe`, `caps: []`, -61% native ELF, and -14% Peak RSS.
+<!-- blood-libs:benchmarks:end -->
 
 ## License
 

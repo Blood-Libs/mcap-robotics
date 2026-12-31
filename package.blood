@@ -1,0 +1,15 @@
+/// Pure Blood zero-allocation binary codec for Foxglove MCAP v0 robotics, ROS2, and
+/// autonomous sensor-log containers: 8-byte leading/trailing magic framing, IEEE CRC-32
+/// slicing-by-4 validation (`data_crc`, `chunk_crc`, `summary_crc`, `attachment_crc`),
+/// all 15 official record opcodes (`Header` through `DataEnd`) plus private/unknown records,
+/// zero-allocation streaming views (`McapView`, `RawRecordIter`, `MessageIter`, `SummaryView`,
+/// `MapEntryIter`, `MessageIndexIter`, `ChannelCountIter`, `ChannelOffsetIter`), pure Blood
+/// LZ4 Frame chunk decoder, and a canonical MCAP v0 round-trip writer (`McapWriter`).
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies,
+/// freestanding `wasm32-unknown-unknown` compatible.
+Package {
+    name: "mcap_robotics"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

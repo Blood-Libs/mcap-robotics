@@ -1,0 +1,413 @@
+/// Pure Blood LZ4 Frame Format v1.6.1 decoder (magic `0x184D2204`) and XXHash32 checksum
+/// implementation for decoding `"lz4"`-compressed Foxglove MCAP v0 chunks without C bindings.
+///
+/// Supports:
+/// - Standard LZ4 frames (`0x184D2204`) with independent or dependent blocks (64 KiB back-window),
+/// - Compressed blocks and uncompressed blocks (MSB bit 31 set),
+/// - Optional content size, optional block checksums, optional content checksum (XXHash32),
+/// - Skippable frames (`0x184D2A50..=0x184D2A5F`),
+/// - Strict anti-zip-bomb output limit (`max_out`) and bounds checks on every literal/match copy.
+///
+/// Note: Uncompressed MCAP chunks (`compression == ""`) bypass this module completely and
+/// operate with zero heap allocations (`@budget(max_heap_allocs: 0)`).
+namespace mcap_robotics
+
+/// Standard LZ4 Frame magic number (`04 22 4D 18` little-endian).
+pub const LZ4_FRAME_MAGIC: u32 = 0x184D_2204u32
+
+/// Skippable LZ4 Frame magic range mask (`0x184D2A50..=0x184D2A5F`).
+pub const LZ4_SKIPPABLE_MAGIC_MASK: u32 = 0xFFFF_FFF0u32
+pub const LZ4_SKIPPABLE_MAGIC_BASE: u32 = 0x184D_2A50u32
+
+/// Decompression error subcodes returned inside `McapError.DecompressionError { code }`.
+pub const LZ4_ERR_TRUNCATED: u8 = 1u8
+pub const LZ4_ERR_BAD_MAGIC: u8 = 2u8
+pub const LZ4_ERR_BAD_VERSION: u8 = 3u8
+pub const LZ4_ERR_RESERVED_BIT: u8 = 4u8
+pub const LZ4_ERR_DICT_UNSUPPORTED: u8 = 5u8
+pub const LZ4_ERR_HEADER_CHECKSUM: u8 = 6u8
+pub const LZ4_ERR_BLOCK_CHECKSUM: u8 = 7u8
+pub const LZ4_ERR_CONTENT_CHECKSUM: u8 = 8u8
+pub const LZ4_ERR_CONTENT_SIZE_MISMATCH: u8 = 9u8
+pub const LZ4_ERR_BAD_OFFSET: u8 = 10u8
+pub const LZ4_ERR_OUTPUT_LIMIT: u8 = 11u8
+pub const LZ4_ERR_CORRUPT_BLOCK: u8 = 12u8
+
+// ---------------------------------------------------------------------------
+// XXHash32 (seed = 0, used by LZ4 Frame header / block / content checksums)
+// ---------------------------------------------------------------------------
+
+priv const XXH_P1: u32 = 0x9E37_79B1u32
+priv const XXH_P2: u32 = 0x85EB_CA77u32
+priv const XXH_P3: u32 = 0xC2B2_AE3Du32
+priv const XXH_P4: u32 = 0x27D4_EB2Fu32
+priv const XXH_P5: u32 = 0x1656_67B1u32
+
+@inline(always)
+@overflow(wrap)
+priv fn rotl32(x: u32, r: u32) -> u32 {
+    (x << r) | (x >> (32u32 - r))
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn xxh32_round(acc: u32, input: u32) -> u32 {
+    rotl32(acc + input * XXH_P2, 13u32) * XXH_P1
+}
+
+/// Computes the standard XXHash32 digest of `data` with `seed` (zero-alloc).
+@overflow(wrap)
+pub fn xxhash32(data: [u8], seed: u32) -> u32 {
+    let n: u64 = data.len()
+    let i: u64 = 0u64
+    let h: u32 = 0u32
+
+    if n >= 16u64 {
+        let v1: u32 = seed + XXH_P1 + XXH_P2
+        let v2: u32 = seed + XXH_P2
+        let v3: u32 = seed
+        let v4: u32 = seed - XXH_P1
+        let limit: u64 = n - 16u64
+        while i <= limit {
+            v1 = xxh32_round(v1, std.bytes.load_u32_le(data, i))
+            v2 = xxh32_round(v2, std.bytes.load_u32_le(data, i + 4u64))
+            v3 = xxh32_round(v3, std.bytes.load_u32_le(data, i + 8u64))
+            v4 = xxh32_round(v4, std.bytes.load_u32_le(data, i + 12u64))
+            i += 16u64
+        }
+        h = rotl32(v1, 1u32) + rotl32(v2, 7u32) + rotl32(v3, 12u32) + rotl32(v4, 18u32)
+    } else {
+        h = seed + XXH_P5
+    }
+
+    h = h + n.to_u32()
+
+    while n - i >= 4u64 {
+        let lane: u32 = std.bytes.load_u32_le(data, i)
+        h = rotl32(h + lane * XXH_P3, 17u32) * XXH_P4
+        i += 4u64
+    }
+
+    while i < n {
+        h = rotl32(h + data[i].to_u32() * XXH_P5, 11u32) * XXH_P1
+        i += 1u64
+    }
+
+    h = h ^ (h >> 15u32)
+    h = h * XXH_P2
+    h = h ^ (h >> 13u32)
+    h = h * XXH_P3
+    h ^ (h >> 16u32)
+}
+
+// ---------------------------------------------------------------------------
+// Raw LZ4 Block Decoder
+// ---------------------------------------------------------------------------
+
+/// Decompresses a single raw LZ4 block from `src` appending into `out`.
+/// `window_floor` is the minimum index in `out` that back-references may address
+/// (`out.len()` for independent blocks; `0` or saturating `out.len() - 65536` for dependent blocks).
+pub fn lz4_decompress_block_into(
+    src: [u8],
+    mut out: Vec<u8>,
+    window_floor: u64,
+    max_out: u64,
+) -> () fails { McapError } {
+    let n: u64 = src.len()
+    let pos: u64 = 0u64
+
+    while pos < n {
+        let token: u8 = src[pos]
+        pos += 1u64
+
+        // 1. Literal length
+        let lit_len: u64 = ((token >> 4u8) & 0x0Fu8).to_u64()
+        if lit_len == 15u64 {
+            loop {
+                if pos >= n {
+                    fail .DecompressionError { code: LZ4_ERR_CORRUPT_BLOCK }
+                }
+                let ext: u8 = src[pos]
+                pos += 1u64
+                lit_len = checked_add_u64(lit_len, ext.to_u64())?
+                if lit_len > max_out {
+                    fail .DecompressionError { code: LZ4_ERR_OUTPUT_LIMIT }
+                }
+                if ext != 255u8 {
+                    break
+                }
+            }
+        }
+
+        if lit_len > n - pos {
+            fail .DecompressionError { code: LZ4_ERR_CORRUPT_BLOCK }
+        }
+        if lit_len > max_out - out.len() {
+            fail .DecompressionError { code: LZ4_ERR_OUTPUT_LIMIT }
+        }
+
+        let li: u64 = 0u64
+        while li < lit_len {
+            out.push(src[pos + li])
+            li += 1u64
+        }
+        pos += lit_len
+
+        // End of block reached right after literals (standard LZ4 block termination).
+        if pos == n {
+            break
+        }
+
+        // 2. Match offset (2-byte little-endian)
+        if n - pos < 2u64 {
+            fail .DecompressionError { code: LZ4_ERR_CORRUPT_BLOCK }
+        }
+        let offset: u64 = std.bytes.load_u16_le(src, pos).to_u64()
+        pos += 2u64
+        if offset == 0u64 || offset > out.len() - window_floor {
+            fail .DecompressionError { code: LZ4_ERR_BAD_OFFSET }
+        }
+
+        // 3. Match length (base 4 + low nibble + extensions)
+        let match_len: u64 = (token & 0x0Fu8).to_u64() + 4u64
+        if (token & 0x0Fu8) == 15u8 {
+            loop {
+                if pos >= n {
+                    fail .DecompressionError { code: LZ4_ERR_CORRUPT_BLOCK }
+                }
+                let ext: u8 = src[pos]
+                pos += 1u64
+                match_len = checked_add_u64(match_len, ext.to_u64())?
+                if match_len > max_out {
+                    fail .DecompressionError { code: LZ4_ERR_OUTPUT_LIMIT }
+                }
+                if ext != 255u8 {
+                    break
+                }
+            }
+        }
+
+        if match_len > max_out - out.len() {
+            fail .DecompressionError { code: LZ4_ERR_OUTPUT_LIMIT }
+        }
+
+        // Byte-by-byte copy handles overlapping RLE matches (e.g. offset == 1).
+        let src_idx: u64 = out.len() - offset
+        let mi: u64 = 0u64
+        while mi < match_len {
+            let b: u8 = out[src_idx + mi]
+            out.push(b)
+            mi += 1u64
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// LZ4 Frame Format v1.6.1 Decoder
+// ---------------------------------------------------------------------------
+
+/// Decompresses an LZ4 Frame stream (single or concatenated frames, plus skippable frames)
+/// with an explicit anti-zip-bomb `max_out` byte limit.
+pub fn lz4_decompress_frame(src: [u8], max_out: u64) -> Vec<u8> fails { McapError } {
+    let n: u64 = src.len()
+    if n < 7u64 {
+        fail .DecompressionError { code: LZ4_ERR_TRUNCATED }
+    }
+    let out: Vec<u8> = []
+    let pos: u64 = 0u64
+    let decoded_any: bool = false
+
+    while pos < n {
+        if n - pos < 4u64 {
+            fail .DecompressionError { code: LZ4_ERR_TRUNCATED }
+        }
+        let magic: u32 = std.bytes.load_u32_le(src, pos)
+        pos += 4u64
+
+        // Skippable frame: 4B magic + 4B size + payload
+        if (magic & LZ4_SKIPPABLE_MAGIC_MASK) == LZ4_SKIPPABLE_MAGIC_BASE {
+            if n - pos < 4u64 {
+                fail .DecompressionError { code: LZ4_ERR_TRUNCATED }
+            }
+            let skip_len: u64 = std.bytes.load_u32_le(src, pos).to_u64()
+            pos += 4u64
+            if skip_len > n - pos {
+                fail .DecompressionError { code: LZ4_ERR_TRUNCATED }
+            }
+            pos += skip_len
+            continue
+        }
+
+        if magic != LZ4_FRAME_MAGIC {
+            fail .DecompressionError { code: LZ4_ERR_BAD_MAGIC }
+        }
+        decoded_any = true
+
+        // Descriptor starts right after magic (FLG + BD + optional ContentSize + optional DictID)
+        let desc_start: u64 = pos
+        if n - pos < 3u64 {
+            fail .DecompressionError { code: LZ4_ERR_TRUNCATED }
+        }
+        let flg: u8 = src[pos]
+        let bd: u8 = src[pos + 1u64]
+        pos += 2u64
+
+        // Version bits [7:6] must be 0b01
+        if ((flg >> 6u8) & 0x03u8) != 0x01u8 {
+            fail .DecompressionError { code: LZ4_ERR_BAD_VERSION }
+        }
+        // Reserved bit 1 in FLG and reserved bits in BD must be zero
+        if (flg & 0x02u8) != 0u8 || (bd & 0x8Fu8) != 0u8 {
+            fail .DecompressionError { code: LZ4_ERR_RESERVED_BIT }
+        }
+        let block_indep: bool = (flg & 0x20u8) != 0u8
+        let has_block_checksum: bool = (flg & 0x10u8) != 0u8
+        let has_content_size: bool = (flg & 0x08u8) != 0u8
+        let has_content_checksum: bool = (flg & 0x04u8) != 0u8
+        let has_dict_id: bool = (flg & 0x01u8) != 0u8
+
+        let expected_content_size: u64 = 0u64
+        if has_content_size {
+            if n - pos < 8u64 {
+                fail .DecompressionError { code: LZ4_ERR_TRUNCATED }
+            }
+            expected_content_size = std.bytes.load_u64_le(src, pos)
+            if expected_content_size > max_out - out.len() {
+                fail .DecompressionError { code: LZ4_ERR_OUTPUT_LIMIT }
+            }
+            pos += 8u64
+        }
+        if has_dict_id {
+            fail .DecompressionError { code: LZ4_ERR_DICT_UNSUPPORTED }
+        }
+
+        // Verify header checksum byte: (XXH32(descriptor, 0) >> 8) & 0xFF
+        if n - pos < 1u64 {
+            fail .DecompressionError { code: LZ4_ERR_TRUNCATED }
+        }
+        let hc_expected: u8 = ((xxhash32(src[desc_start..pos], 0u32) >> 8u32) & 0xFFu32).to_u8()
+        let hc_saved: u8 = src[pos]
+        pos += 1u64
+        if hc_saved != hc_expected {
+            fail .DecompressionError { code: LZ4_ERR_HEADER_CHECKSUM }
+        }
+
+        let frame_out_start: u64 = out.len()
+
+        // Decode data blocks until EndMark (block_size == 0)
+        loop {
+            if n - pos < 4u64 {
+                fail .DecompressionError { code: LZ4_ERR_TRUNCATED }
+            }
+            let raw_size: u32 = std.bytes.load_u32_le(src, pos)
+            pos += 4u64
+            if raw_size == 0u32 {
+                break
+            }
+            let is_uncompressed: bool = (raw_size & 0x8000_0000u32) != 0u32
+            let block_len: u64 = (raw_size & 0x7FFF_FFFFu32).to_u64()
+            if block_len > n - pos {
+                fail .DecompressionError { code: LZ4_ERR_TRUNCATED }
+            }
+            let block_bytes: [u8] = src[pos..pos + block_len]
+            pos += block_len
+
+            if has_block_checksum {
+                if n - pos < 4u64 {
+                    fail .DecompressionError { code: LZ4_ERR_TRUNCATED }
+                }
+                let saved_bc: u32 = std.bytes.load_u32_le(src, pos)
+                pos += 4u64
+                if xxhash32(block_bytes, 0u32) != saved_bc {
+                    fail .DecompressionError { code: LZ4_ERR_BLOCK_CHECKSUM }
+                }
+            }
+
+            if is_uncompressed {
+                if block_len > max_out - out.len() {
+                    fail .DecompressionError { code: LZ4_ERR_OUTPUT_LIMIT }
+                }
+                let bi: u64 = 0u64
+                while bi < block_len {
+                    out.push(block_bytes[bi])
+                    bi += 1u64
+                }
+            } else {
+                let floor: u64 = if block_indep {
+                    out.len()
+                } else if out.len() > frame_out_start + 65536u64 {
+                    out.len() - 65536u64
+                } else {
+                    frame_out_start
+                }
+                lz4_decompress_block_into(block_bytes, mut out, floor, max_out)?
+            }
+        }
+
+        let frame_out_len: u64 = out.len() - frame_out_start
+        if has_content_size && frame_out_len != expected_content_size {
+            fail .DecompressionError { code: LZ4_ERR_CONTENT_SIZE_MISMATCH }
+        }
+
+        if has_content_checksum {
+            if n - pos < 4u64 {
+                fail .DecompressionError { code: LZ4_ERR_TRUNCATED }
+            }
+            let saved_cc: u32 = std.bytes.load_u32_le(src, pos)
+            pos += 4u64
+            let frame_slice: [u8] = out.view_of()[frame_out_start..out.len()]
+            if xxhash32(frame_slice, 0u32) != saved_cc {
+                fail .DecompressionError { code: LZ4_ERR_CONTENT_CHECKSUM }
+            }
+        }
+    }
+
+    if !decoded_any {
+        fail .DecompressionError { code: LZ4_ERR_BAD_MAGIC }
+    }
+    out
+}
+
+/// Decompresses a `ChunkRecord`'s `records` payload into a `Vec<u8>`, supporting both
+/// `""` (uncompressed copy) and `"lz4"` (LZ4 Frame v1.6.1), verifying `uncompressed_size`
+/// and `uncompressed_crc` (if non-zero) under an explicit `max_out` cap.
+pub fn decompress_chunk_records(chunk: ChunkRecord, max_out: u64) -> Vec<u8> fails { McapError } {
+    if chunk.uncompressed_size > max_out {
+        fail .DecompressionError { code: LZ4_ERR_OUTPUT_LIMIT }
+    }
+    let out: Vec<u8> = match chunk.compression_kind() {
+        .None => {
+            if chunk.records.len() != chunk.uncompressed_size {
+                fail .BadChunkLength {
+                    declared: chunk.uncompressed_size,
+                    available: chunk.records.len(),
+                }
+            }
+            let v: Vec<u8> = Vec.with_capacity<u8>(chunk.records.len())
+            let i: u64 = 0u64
+            while i < chunk.records.len() {
+                v.push(chunk.records[i])
+                i += 1u64
+            }
+            v
+        },
+        .Lz4 => {
+            let v: Vec<u8> = lz4_decompress_frame(chunk.records, max_out)?
+            if v.len() != chunk.uncompressed_size {
+                fail .DecompressionError { code: LZ4_ERR_CONTENT_SIZE_MISMATCH }
+            }
+            v
+        },
+        .Zstd | .Zlib | .Other => {
+            fail .UnsupportedCompression { len: chunk.compression.len() }
+        },
+    }
+
+    if chunk.uncompressed_crc != 0u32 {
+        let calc: u32 = crc32_ieee(out.view_of())
+        if calc != chunk.uncompressed_crc {
+            fail .BadChunkCrc { saved: chunk.uncompressed_crc, calculated: calc }
+        }
+    }
+    out
+}

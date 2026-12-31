@@ -1,0 +1,984 @@
+/// Zero-allocation streaming views over Foxglove MCAP v0 containers (`McapView`,
+/// `RawRecordIter`, `SummaryView`, `MessageIter`, `ChannelTopicCache`, and typed summary
+/// iterators). Every view and iterator is `@derive(Copy)` and passes
+/// `@budget(max_heap_allocs: 0)` in the Blood BIR VM.
+namespace mcap_robotics
+
+// ---------------------------------------------------------------------------
+// RawRecordIter (Zero-Alloc Framing Scanner)
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation iterator over a contiguous sequence of framed MCAP records
+/// `(opcode: u8, len: u64 LE, body[len])` without leading/trailing magic.
+@derive(Copy)
+pub struct RawRecordIter {
+    priv buf: [u8]
+    priv pos: u64
+    priv base_offset: u64
+}
+
+/// Creates a `RawRecordIter` over `bytes`, reporting `file_offset = base_offset + pos`.
+@inline(always)
+pub fn RawRecordIter.new(bytes: [u8], base_offset: u64) -> RawRecordIter {
+    RawRecordIter { buf: bytes, pos: 0u64, base_offset }
+}
+
+/// Current byte offset within the underlying slice.
+@inline(always)
+pub fn RawRecordIter.offset(it: RawRecordIter) -> u64 {
+    it.pos
+}
+
+/// Remaining unread bytes in the underlying slice.
+@inline(always)
+pub fn RawRecordIter.remaining(it: RawRecordIter) -> u64 {
+    it.buf.len() - it.pos
+}
+
+/// Returns `true` when the cursor has reached the end of the slice.
+@inline(always)
+pub fn RawRecordIter.is_empty(it: RawRecordIter) -> bool {
+    it.pos >= it.buf.len()
+}
+
+/// Reads and advances past the next framed record, returning its zero-copy `RawRecord`.
+@inline
+pub fn RawRecordIter.next(mut it: RawRecordIter) -> Option<RawRecord> fails { McapError } {
+    let n: u64 = it.buf.len()
+    if it.pos >= n {
+        return .None
+    }
+    let rem: u64 = n - it.pos
+    if rem < RECORD_HEADER_LEN {
+        fail .Truncated { needed: RECORD_HEADER_LEN, available: rem }
+    }
+    let opcode: u8 = it.buf[it.pos]
+    if opcode == 0x00u8 {
+        fail .InvalidOpcode { opcode }
+    }
+    let rec_len: u64 = std.bytes.load_u64_le(it.buf, it.pos + 1u64)
+    let body_start: u64 = it.pos + RECORD_HEADER_LEN
+    let avail: u64 = n - body_start
+    if rec_len > avail {
+        fail .InvalidRecordLength { opcode, declared: rec_len, available: avail }
+    }
+    let file_offset: u64 = checked_add_u64(it.base_offset, it.pos)?
+    let body_offset: u64 = checked_add_u64(it.base_offset, body_start)?
+    let body: [u8] = it.buf[body_start..body_start + rec_len]
+    it.pos = body_start + rec_len
+    .Some(RawRecord { opcode, file_offset, body_offset, body })
+}
+
+/// Reads the next framed record and parses it into a typed `Record`.
+@inline
+pub fn RawRecordIter.next_parsed(mut it: RawRecordIter) -> Option<Record> fails { McapError } {
+    let .Some(raw) = it.next()? else { return .None }
+    .Some(parse_record(raw.opcode, raw.body)?)
+}
+
+/// Returns a zero-allocation `RawRecordIter` over an uncompressed (`""`) chunk's inner records.
+pub fn ChunkRecord.raw_records(chunk: ChunkRecord) -> RawRecordIter fails { McapError } {
+    if !chunk.is_uncompressed() {
+        fail .UnsupportedCompression { len: chunk.compression.len() }
+    }
+    RawRecordIter.new(chunk.records, 0u64)
+}
+
+// ---------------------------------------------------------------------------
+// McapView (O(1) Magic + Footer Validated Container View)
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation view of a complete MCAP v0 file in memory (`@derive(Copy)`).
+///
+/// `McapView.parse(buf)` validates leading magic, trailing magic, and the 29-byte `Footer`
+/// record in O(1) time without scanning the data section.
+@derive(Copy)
+pub struct McapView {
+    priv buf: [u8]
+    priv footer_rec: FooterRecord
+    priv footer_pos: u64
+}
+
+/// Validates leading magic, trailing magic, and the `Footer` record in O(1) time.
+pub fn McapView.parse(buf: [u8]) -> McapView fails { McapError } {
+    let n: u64 = buf.len()
+    if n < MIN_FILE_LEN {
+        fail .Truncated { needed: MIN_FILE_LEN, available: n }
+    }
+    if !has_mcap_magic_at(buf, 0u64) {
+        fail .BadLeadingMagic
+    }
+    if !has_mcap_magic_at(buf, n - MCAP_MAGIC_LEN) {
+        fail .BadTrailingMagic
+    }
+    let footer_pos: u64 = n - MCAP_MAGIC_LEN - FOOTER_RECORD_LEN
+    let op: u8 = buf[footer_pos]
+    let flen: u64 = std.bytes.load_u64_le(buf, footer_pos + 1u64)
+    if op != OP_FOOTER || flen != FOOTER_BODY_LEN {
+        fail .BadFooter { found_opcode: op, found_len: flen }
+    }
+    let footer_rec: FooterRecord = parse_footer(
+        buf[footer_pos + RECORD_HEADER_LEN..footer_pos + FOOTER_RECORD_LEN],
+    )?
+
+    if footer_rec.summary_start != 0u64 {
+        if footer_rec.summary_start < MCAP_MAGIC_LEN || footer_rec.summary_start > footer_pos {
+            fail .BadIndex {
+                offset: footer_rec.summary_start,
+                length: footer_pos,
+            }
+        }
+    }
+    if footer_rec.summary_offset_start != 0u64 {
+        if footer_rec.summary_offset_start < MCAP_MAGIC_LEN
+            || footer_rec.summary_offset_start > footer_pos
+        {
+            fail .BadIndex {
+                offset: footer_rec.summary_offset_start,
+                length: footer_pos,
+            }
+        }
+        if footer_rec.summary_start != 0u64
+            && footer_rec.summary_offset_start < footer_rec.summary_start
+        {
+            fail .BadIndex {
+                offset: footer_rec.summary_offset_start,
+                length: footer_rec.summary_start,
+            }
+        }
+    }
+
+    McapView { buf, footer_rec, footer_pos }
+}
+
+/// Returns the entire underlying MCAP file byte slice.
+@inline(always)
+pub fn McapView.bytes(v: McapView) -> [u8] {
+    v.buf
+}
+
+/// Total file length in bytes.
+@inline(always)
+pub fn McapView.len(v: McapView) -> u64 {
+    v.buf.len()
+}
+
+/// Parsed `Footer (0x02)` record (O(1)).
+@inline(always)
+pub fn McapView.footer(v: McapView) -> FooterRecord {
+    v.footer_rec
+}
+
+/// File byte offset of the `Footer (0x02)` record opcode byte (O(1)).
+@inline(always)
+pub fn McapView.footer_offset(v: McapView) -> u64 {
+    v.footer_pos
+}
+
+/// Returns `true` when the footer points to a Summary section (`summary_start != 0`).
+@inline(always)
+pub fn McapView.has_summary(v: McapView) -> bool {
+    v.footer_rec.summary_start != 0u64
+}
+
+/// Returns `true` when the footer points to a Summary Offset section (`summary_offset_start != 0`).
+@inline(always)
+pub fn McapView.has_summary_offsets(v: McapView) -> bool {
+    v.footer_rec.summary_offset_start != 0u64
+}
+
+/// Reads and validates the `Header (0x01)` record immediately following the leading magic (O(1)).
+pub fn McapView.header(v: McapView) -> HeaderRecord from { v } fails { McapError } {
+    let slice: [u8] = v.buf[MCAP_MAGIC_LEN..v.footer_pos]
+    if slice.len() < RECORD_HEADER_LEN {
+        fail .Truncated { needed: RECORD_HEADER_LEN, available: slice.len() }
+    }
+    let op: u8 = slice[0u64]
+    if op != OP_HEADER {
+        fail .BadHeader { found_opcode: op }
+    }
+    let rlen: u64 = std.bytes.load_u64_le(slice, 1u64)
+    let avail: u64 = slice.len() - RECORD_HEADER_LEN
+    if rlen > avail {
+        fail .InvalidRecordLength { opcode: op, declared: rlen, available: avail }
+    }
+    parse_header(slice[RECORD_HEADER_LEN..RECORD_HEADER_LEN + rlen])?
+}
+
+/// Iterates all records between the leading magic and the `Footer` record (Data + Summary + SummaryOffset).
+@inline(always)
+pub fn McapView.records(v: McapView) -> RawRecordIter {
+    RawRecordIter.new(v.buf[MCAP_MAGIC_LEN..v.footer_pos], MCAP_MAGIC_LEN)
+}
+
+/// Iterates records in the Data section (from offset 8 up to `summary_start` if present, else `footer_offset`).
+@inline(always)
+pub fn McapView.data_records(v: McapView) -> RawRecordIter {
+    let end: u64 = if v.footer_rec.summary_start != 0u64 {
+        v.footer_rec.summary_start
+    } else {
+        v.footer_pos
+    }
+    RawRecordIter.new(v.buf[MCAP_MAGIC_LEN..end], MCAP_MAGIC_LEN)
+}
+
+/// Returns an O(1) zero-allocation `SummaryView` via `Footer.summary_start`, or `.None` if no summary exists.
+@inline
+pub fn McapView.summary(v: McapView) -> Option<SummaryView> {
+    if v.footer_rec.summary_start == 0u64 {
+        return .None
+    }
+    let end: u64 = if v.footer_rec.summary_offset_start != 0u64 {
+        v.footer_rec.summary_offset_start
+    } else {
+        v.footer_pos
+    }
+    .Some(SummaryView {
+        file_buf: v.buf,
+        start: v.footer_rec.summary_start,
+        end,
+    })
+}
+
+/// Returns an O(1) zero-allocation iterator over `SummaryOffset (0x0E)` records via `Footer.summary_offset_start`.
+@inline
+pub fn McapView.summary_offsets(v: McapView) -> SummaryOffsetIter {
+    if v.footer_rec.summary_offset_start == 0u64 {
+        return SummaryOffsetIter { inner: RawRecordIter.new([], 0u64) }
+    }
+    SummaryOffsetIter {
+        inner: RawRecordIter.new(
+            v.buf[v.footer_rec.summary_offset_start..v.footer_pos],
+            v.footer_rec.summary_offset_start,
+        ),
+    }
+}
+
+/// Verifies `Footer.summary_crc` over all bytes from `summary_start` through the end of
+/// `Footer.summary_offset_start` (`footer_pos + 25`). No-op if `summary_crc == 0`.
+pub fn McapView.verify_summary_crc(v: McapView) -> () fails { McapError } {
+    if v.footer_rec.summary_crc == 0u32 {
+        return ()
+    }
+    let crc_start: u64 = if v.footer_rec.summary_start != 0u64 {
+        v.footer_rec.summary_start
+    } else if v.footer_rec.summary_offset_start != 0u64 {
+        v.footer_rec.summary_offset_start
+    } else {
+        v.footer_pos
+    }
+    // 9 (opcode + length) + 8 (summary_start) + 8 (summary_offset_start) = 25 bytes into Footer
+    let crc_end: u64 = v.footer_pos + 25u64
+    let calc: u32 = crc32_ieee(v.buf[crc_start..crc_end])
+    if calc != v.footer_rec.summary_crc {
+        fail .BadSummaryCrc { saved: v.footer_rec.summary_crc, calculated: calc }
+    }
+}
+
+/// Locates the top-level `DataEnd (0x0F)` record and verifies `data_section_crc` over
+/// `buf[0..data_end_offset]` (including leading magic). No-op if `data_section_crc == 0`
+/// or if no `DataEnd` record exists.
+pub fn McapView.verify_data_crc(v: McapView) -> () fails { McapError } {
+    // Fast path: when summary_start is present and preceded by a canonical 13-byte DataEnd record.
+    let data_end_limit: u64 = if v.footer_rec.summary_start != 0u64 {
+        v.footer_rec.summary_start
+    } else {
+        v.footer_pos
+    }
+    let fast_len: u64 = RECORD_HEADER_LEN + DATA_END_BODY_LEN
+    if data_end_limit >= MCAP_MAGIC_LEN + fast_len {
+        let cand: u64 = data_end_limit - fast_len
+        if v.buf[cand] == OP_DATA_END
+            && std.bytes.load_u64_le(v.buf, cand + 1u64) == DATA_END_BODY_LEN
+        {
+            let saved: u32 = std.bytes.load_u32_le(v.buf, cand + RECORD_HEADER_LEN)
+            if saved != 0u32 {
+                let calc: u32 = crc32_ieee(v.buf[0u64..cand])
+                if calc != saved {
+                    fail .BadDataCrc { saved, calculated: calc }
+                }
+            }
+            return ()
+        }
+    }
+
+    // General path: scan top-level data records for DataEnd (0x0F).
+    let it: RawRecordIter = v.data_records()
+    loop {
+        let .Some(raw) = it.next()? else { break }
+        if raw.opcode == OP_DATA_END {
+            let de: DataEndRecord = parse_data_end(raw.body)?
+            if de.data_section_crc != 0u32 {
+                let calc: u32 = crc32_ieee(v.buf[0u64..raw.file_offset])
+                if calc != de.data_section_crc {
+                    fail .BadDataCrc { saved: de.data_section_crc, calculated: calc }
+                }
+            }
+            return ()
+        }
+    }
+}
+
+/// Reads the `Chunk (0x06)` record referenced by a `ChunkIndexRecord` in O(1) time.
+pub fn McapView.read_chunk_at(v: McapView, idx: ChunkIndexRecord) -> ChunkRecord fails { McapError } {
+    let end: u64 = checked_add_u64(idx.chunk_start_offset, idx.chunk_length)?
+    if idx.chunk_length < RECORD_HEADER_LEN || end > v.buf.len() {
+        fail .BadIndex { offset: idx.chunk_start_offset, length: idx.chunk_length }
+    }
+    let op: u8 = v.buf[idx.chunk_start_offset]
+    if op != OP_CHUNK {
+        fail .BadIndex { offset: idx.chunk_start_offset, length: idx.chunk_length }
+    }
+    let body_len: u64 = std.bytes.load_u64_le(v.buf, idx.chunk_start_offset + 1u64)
+    if checked_add_u64(RECORD_HEADER_LEN, body_len)? != idx.chunk_length {
+        fail .BadIndex { offset: idx.chunk_start_offset, length: idx.chunk_length }
+    }
+    parse_chunk(v.buf[idx.chunk_start_offset + RECORD_HEADER_LEN..end])?
+}
+
+/// Reads a `MessageIndex (0x07)` record at an exact file byte offset in O(1) time.
+pub fn McapView.read_message_index_at(v: McapView, offset: u64) -> MessageIndexRecord from { v } fails { McapError } {
+    if offset > v.buf.len() || v.buf.len() - offset < RECORD_HEADER_LEN {
+        fail .BadIndex { offset, length: RECORD_HEADER_LEN }
+    }
+    let op: u8 = v.buf[offset]
+    if op != OP_MESSAGE_INDEX {
+        fail .BadIndex { offset, length: RECORD_HEADER_LEN }
+    }
+    let body_len: u64 = std.bytes.load_u64_le(v.buf, offset + 1u64)
+    let body_start: u64 = offset + RECORD_HEADER_LEN
+    if body_len > v.buf.len() - body_start {
+        fail .BadIndex { offset, length: body_len }
+    }
+    parse_message_index(v.buf[body_start..body_start + body_len])?
+}
+
+/// Reads the `Attachment (0x09)` record referenced by an `AttachmentIndexRecord` in O(1) time
+/// and verifies its IEEE CRC-32 if non-zero.
+pub fn McapView.read_attachment_at(
+    v: McapView,
+    idx: AttachmentIndexRecord,
+) -> AttachmentRecord from { v } fails { McapError } {
+    let end: u64 = checked_add_u64(idx.offset, idx.length)?
+    if idx.length < RECORD_HEADER_LEN || end > v.buf.len() {
+        fail .BadIndex { offset: idx.offset, length: idx.length }
+    }
+    if v.buf[idx.offset] != OP_ATTACHMENT {
+        fail .BadIndex { offset: idx.offset, length: idx.length }
+    }
+    let body_len: u64 = std.bytes.load_u64_le(v.buf, idx.offset + 1u64)
+    if checked_add_u64(RECORD_HEADER_LEN, body_len)? != idx.length {
+        fail .BadIndex { offset: idx.offset, length: idx.length }
+    }
+    parse_attachment(v.buf[idx.offset + RECORD_HEADER_LEN..end])?
+}
+
+/// Reads the `Metadata (0x0C)` record referenced by a `MetadataIndexRecord` in O(1) time.
+pub fn McapView.read_metadata_at(
+    v: McapView,
+    idx: MetadataIndexRecord,
+) -> MetadataRecord from { v } fails { McapError } {
+    let end: u64 = checked_add_u64(idx.offset, idx.length)?
+    if idx.length < RECORD_HEADER_LEN || end > v.buf.len() {
+        fail .BadIndex { offset: idx.offset, length: idx.length }
+    }
+    if v.buf[idx.offset] != OP_METADATA {
+        fail .BadIndex { offset: idx.offset, length: idx.length }
+    }
+    let body_len: u64 = std.bytes.load_u64_le(v.buf, idx.offset + 1u64)
+    if checked_add_u64(RECORD_HEADER_LEN, body_len)? != idx.length {
+        fail .BadIndex { offset: idx.offset, length: idx.length }
+    }
+    parse_metadata(v.buf[idx.offset + RECORD_HEADER_LEN..end])?
+}
+
+/// Random-access O(1) seek directly to a single `MessageRecord` inside an uncompressed chunk
+/// using a `ChunkIndexRecord` and `MessageIndexEntry` (zero heap allocations).
+pub fn McapView.seek_message(
+    v: McapView,
+    chunk_idx: ChunkIndexRecord,
+    entry: MessageIndexEntry,
+) -> MessageRecord from { v } fails { McapError } {
+    let chunk: ChunkRecord = v.read_chunk_at(chunk_idx)?
+    if !chunk.is_uncompressed() {
+        fail .UnsupportedCompression { len: chunk.compression.len() }
+    }
+    let recs: [u8] = chunk.records
+    if entry.offset > recs.len() || recs.len() - entry.offset < RECORD_HEADER_LEN {
+        fail .BadIndex { offset: entry.offset, length: RECORD_HEADER_LEN }
+    }
+    if recs[entry.offset] != OP_MESSAGE {
+        fail .BadIndex { offset: entry.offset, length: RECORD_HEADER_LEN }
+    }
+    let mlen: u64 = std.bytes.load_u64_le(recs, entry.offset + 1u64)
+    let mstart: u64 = entry.offset + RECORD_HEADER_LEN
+    if mlen > recs.len() - mstart {
+        fail .BadIndex { offset: entry.offset, length: mlen }
+    }
+    parse_message(recs[mstart..mstart + mlen])?
+}
+
+/// Returns a zero-allocation `MessageIter` over all messages in the Data section
+/// (direct messages + uncompressed `""` chunks) without validating chunk CRCs.
+@inline(always)
+pub fn McapView.messages(v: McapView) -> MessageIter {
+    MessageIter.new(v.data_records(), false)
+}
+
+/// Returns a zero-allocation `MessageIter` over all messages in the Data section,
+/// validating every uncompressed chunk's IEEE CRC-32 before emitting its messages.
+@inline(always)
+pub fn McapView.messages_checked(v: McapView) -> MessageIter {
+    MessageIter.new(v.data_records(), true)
+}
+
+// ---------------------------------------------------------------------------
+// SummaryView & Typed Zero-Alloc Summary Iterators
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation view of the MCAP Summary section (`@derive(Copy)`).
+@derive(Copy)
+pub struct SummaryView {
+    priv file_buf: [u8]
+    priv start: u64
+    priv end: u64
+}
+
+/// File offset of the first byte of the Summary section.
+@inline(always)
+pub fn SummaryView.start_offset(sv: SummaryView) -> u64 {
+    sv.start
+}
+
+/// Byte length of the Summary section (excluding SummaryOffset and Footer).
+@inline(always)
+pub fn SummaryView.byte_len(sv: SummaryView) -> u64 {
+    sv.end - sv.start
+}
+
+/// Raw record iterator over all records inside the Summary section.
+@inline(always)
+pub fn SummaryView.records(sv: SummaryView) -> RawRecordIter {
+    RawRecordIter.new(sv.file_buf[sv.start..sv.end], sv.start)
+}
+
+/// Finds and parses the `Statistics (0x0B)` record in the Summary section, if present.
+pub fn SummaryView.statistics(sv: SummaryView) -> Option<StatisticsRecord> from { sv } fails { McapError } {
+    let pos: u64 = sv.start
+    while pos < sv.end {
+        let rem: u64 = sv.end - pos
+        if rem < RECORD_HEADER_LEN {
+            fail .Truncated { needed: RECORD_HEADER_LEN, available: rem }
+        }
+        let op: u8 = sv.file_buf[pos]
+        if op == 0x00u8 {
+            fail .InvalidOpcode { opcode: op }
+        }
+        let rlen: u64 = std.bytes.load_u64_le(sv.file_buf, pos + 1u64)
+        let bstart: u64 = pos + RECORD_HEADER_LEN
+        if rlen > sv.end - bstart {
+            fail .InvalidRecordLength { opcode: op, declared: rlen, available: sv.end - bstart }
+        }
+        let bend: u64 = bstart + rlen
+        if op == OP_STATISTICS {
+            return .Some(parse_statistics(sv.file_buf[bstart..bend])?)
+        }
+        pos = bend
+    }
+    .None
+}
+
+/// Zero-allocation iterator over `Schema (0x03)` records inside a `SummaryView`.
+@derive(Copy)
+pub struct SummarySchemaIter {
+    priv inner: RawRecordIter
+}
+
+/// Advances to the next `SchemaRecord` in the Summary section, rejecting `id == 0`.
+pub fn SummarySchemaIter.next(mut it: SummarySchemaIter) -> Option<SchemaRecord> fails { McapError } {
+    loop {
+        let .Some(raw) = it.inner.next()? else { return .None }
+        if raw.opcode == OP_SCHEMA {
+            let s: SchemaRecord = parse_schema(raw.body)?
+            if s.id == 0u16 {
+                fail .InvalidSchemaId
+            }
+            return .Some(s)
+        }
+    }
+}
+
+/// Returns a zero-allocation iterator over all `Schema` records in the Summary section.
+@inline(always)
+pub fn SummaryView.schemas(sv: SummaryView) -> SummarySchemaIter {
+    SummarySchemaIter { inner: sv.records() }
+}
+
+/// A parsed `ChannelRecord` paired with its file `body_offset` for zero-alloc topic indexing.
+@derive(Copy)
+pub struct SummaryChannelEntry {
+    pub channel: ChannelRecord
+    pub body_offset: u64
+}
+
+/// Zero-allocation iterator over `Channel (0x04)` records inside a `SummaryView`.
+@derive(Copy)
+pub struct SummaryChannelIter {
+    priv inner: RawRecordIter
+}
+
+/// Advances to the next `ChannelRecord` in the Summary section.
+pub fn SummaryChannelIter.next(mut it: SummaryChannelIter) -> Option<ChannelRecord> fails { McapError } {
+    loop {
+        let .Some(raw) = it.inner.next()? else { return .None }
+        if raw.opcode == OP_CHANNEL {
+            return .Some(parse_channel(raw.body)?)
+        }
+    }
+}
+
+/// Advances to the next `ChannelRecord` along with its file `body_offset`.
+pub fn SummaryChannelIter.next_with_offset(
+    mut it: SummaryChannelIter,
+) -> Option<SummaryChannelEntry> fails { McapError } {
+    loop {
+        let .Some(raw) = it.inner.next()? else { return .None }
+        if raw.opcode == OP_CHANNEL {
+            let channel: ChannelRecord = parse_channel(raw.body)?
+            return .Some(SummaryChannelEntry { channel, body_offset: raw.body_offset })
+        }
+    }
+}
+
+/// Returns a zero-allocation iterator over all `Channel` records in the Summary section.
+@inline(always)
+pub fn SummaryView.channels(sv: SummaryView) -> SummaryChannelIter {
+    SummaryChannelIter { inner: sv.records() }
+}
+
+/// Zero-allocation iterator over `ChunkIndex (0x08)` records inside a `SummaryView`.
+@derive(Copy)
+pub struct SummaryChunkIndexIter {
+    priv inner: RawRecordIter
+}
+
+/// Advances to the next `ChunkIndexRecord` in the Summary section.
+pub fn SummaryChunkIndexIter.next(
+    mut it: SummaryChunkIndexIter,
+) -> Option<ChunkIndexRecord> fails { McapError } {
+    loop {
+        let .Some(raw) = it.inner.next()? else { return .None }
+        if raw.opcode == OP_CHUNK_INDEX {
+            return .Some(parse_chunk_index(raw.body)?)
+        }
+    }
+}
+
+/// Returns a zero-allocation iterator over all `ChunkIndex` records in the Summary section.
+@inline(always)
+pub fn SummaryView.chunk_indexes(sv: SummaryView) -> SummaryChunkIndexIter {
+    SummaryChunkIndexIter { inner: sv.records() }
+}
+
+/// Zero-allocation iterator over `AttachmentIndex (0x0A)` records inside a `SummaryView`.
+@derive(Copy)
+pub struct SummaryAttachmentIndexIter {
+    priv inner: RawRecordIter
+}
+
+/// Advances to the next `AttachmentIndexRecord` in the Summary section.
+pub fn SummaryAttachmentIndexIter.next(
+    mut it: SummaryAttachmentIndexIter,
+) -> Option<AttachmentIndexRecord> fails { McapError } {
+    loop {
+        let .Some(raw) = it.inner.next()? else { return .None }
+        if raw.opcode == OP_ATTACHMENT_INDEX {
+            return .Some(parse_attachment_index(raw.body)?)
+        }
+    }
+}
+
+/// Returns a zero-allocation iterator over all `AttachmentIndex` records in the Summary section.
+@inline(always)
+pub fn SummaryView.attachment_indexes(sv: SummaryView) -> SummaryAttachmentIndexIter {
+    SummaryAttachmentIndexIter { inner: sv.records() }
+}
+
+/// Zero-allocation iterator over `MetadataIndex (0x0D)` records inside a `SummaryView`.
+@derive(Copy)
+pub struct SummaryMetadataIndexIter {
+    priv inner: RawRecordIter
+}
+
+/// Advances to the next `MetadataIndexRecord` in the Summary section.
+pub fn SummaryMetadataIndexIter.next(
+    mut it: SummaryMetadataIndexIter,
+) -> Option<MetadataIndexRecord> fails { McapError } {
+    loop {
+        let .Some(raw) = it.inner.next()? else { return .None }
+        if raw.opcode == OP_METADATA_INDEX {
+            return .Some(parse_metadata_index(raw.body)?)
+        }
+    }
+}
+
+/// Returns a zero-allocation iterator over all `MetadataIndex` records in the Summary section.
+@inline(always)
+pub fn SummaryView.metadata_indexes(sv: SummaryView) -> SummaryMetadataIndexIter {
+    SummaryMetadataIndexIter { inner: sv.records() }
+}
+
+/// Zero-allocation iterator over `SummaryOffset (0x0E)` records in the Summary Offset section.
+@derive(Copy)
+pub struct SummaryOffsetIter {
+    priv inner: RawRecordIter
+}
+
+/// Advances to the next `SummaryOffsetRecord`.
+pub fn SummaryOffsetIter.next(
+    mut it: SummaryOffsetIter,
+) -> Option<SummaryOffsetRecord> fails { McapError } {
+    loop {
+        let .Some(raw) = it.inner.next()? else { return .None }
+        if raw.opcode == OP_SUMMARY_OFFSET {
+            return .Some(parse_summary_offset(raw.body)?)
+        }
+    }
+}
+
+/// Looks up a `SchemaRecord` by `schema_id` inside the Summary section without allocating.
+pub fn SummaryView.find_schema(sv: SummaryView, schema_id: u16) -> Option<SchemaRecord> from { sv } fails { McapError } {
+    let pos: u64 = sv.start
+    while pos < sv.end {
+        let rem: u64 = sv.end - pos
+        if rem < RECORD_HEADER_LEN {
+            fail .Truncated { needed: RECORD_HEADER_LEN, available: rem }
+        }
+        let op: u8 = sv.file_buf[pos]
+        if op == 0x00u8 {
+            fail .InvalidOpcode { opcode: op }
+        }
+        let rlen: u64 = std.bytes.load_u64_le(sv.file_buf, pos + 1u64)
+        let bstart: u64 = pos + RECORD_HEADER_LEN
+        if rlen > sv.end - bstart {
+            fail .InvalidRecordLength { opcode: op, declared: rlen, available: sv.end - bstart }
+        }
+        let bend: u64 = bstart + rlen
+        if op == OP_SCHEMA {
+            let s: SchemaRecord = parse_schema(sv.file_buf[bstart..bend])?
+            if s.id == 0u16 {
+                fail .InvalidSchemaId
+            }
+            if s.id == schema_id {
+                return .Some(s)
+            }
+        }
+        pos = bend
+    }
+    .None
+}
+
+/// Looks up a `ChannelRecord` by `channel_id` inside the Summary section without allocating.
+pub fn SummaryView.find_channel(sv: SummaryView, channel_id: u16) -> Option<ChannelRecord> from { sv } fails { McapError } {
+    let pos: u64 = sv.start
+    while pos < sv.end {
+        let rem: u64 = sv.end - pos
+        if rem < RECORD_HEADER_LEN {
+            fail .Truncated { needed: RECORD_HEADER_LEN, available: rem }
+        }
+        let op: u8 = sv.file_buf[pos]
+        if op == 0x00u8 {
+            fail .InvalidOpcode { opcode: op }
+        }
+        let rlen: u64 = std.bytes.load_u64_le(sv.file_buf, pos + 1u64)
+        let bstart: u64 = pos + RECORD_HEADER_LEN
+        if rlen > sv.end - bstart {
+            fail .InvalidRecordLength { opcode: op, declared: rlen, available: sv.end - bstart }
+        }
+        let bend: u64 = bstart + rlen
+        if op == OP_CHANNEL {
+            let c: ChannelRecord = parse_channel(sv.file_buf[bstart..bend])?
+            if c.id == channel_id {
+                return .Some(c)
+            }
+        }
+        pos = bend
+    }
+    .None
+}
+
+/// Validates every record inside the Summary section without allocating:
+/// rejects schema ID `0`, conflicting duplicate schema/channel definitions, and channels
+/// referencing missing schemas.
+pub fn SummaryView.validate(sv: SummaryView) -> () fails { McapError } {
+    let it: RawRecordIter = sv.records()
+    loop {
+        let .Some(raw) = it.next()? else { break }
+        if raw.opcode == OP_SCHEMA {
+            let s: SchemaRecord = parse_schema(raw.body)?
+            if s.id == 0u16 {
+                fail .InvalidSchemaId
+            }
+            let rest: RawRecordIter = it
+            loop {
+                let .Some(r2) = rest.next()? else { break }
+                if r2.opcode == OP_SCHEMA {
+                    let s2: SchemaRecord = parse_schema(r2.body)?
+                    if s2.id == s.id {
+                        if !bytes_eq(s.name, s2.name)
+                            || !bytes_eq(s.encoding, s2.encoding)
+                            || !bytes_eq(s.data, s2.data)
+                        {
+                            fail .ConflictingSchema { schema_id: s.id }
+                        }
+                    }
+                }
+            }
+        } else if raw.opcode == OP_CHANNEL {
+            let c: ChannelRecord = parse_channel(raw.body)?
+            if c.schema_id != 0u16 {
+                let found: Option<SchemaRecord> = sv.find_schema(c.schema_id)?
+                if found is .None {
+                    fail .UnknownSchema { schema_id: c.schema_id }
+                }
+            }
+            let rest: RawRecordIter = it
+            loop {
+                let .Some(r2) = rest.next()? else { break }
+                if r2.opcode == OP_CHANNEL {
+                    let c2: ChannelRecord = parse_channel(r2.body)?
+                    if c2.id == c.id {
+                        if c.schema_id != c2.schema_id
+                            || !bytes_eq(c.topic, c2.topic)
+                            || !bytes_eq(c.message_encoding, c2.message_encoding)
+                            || !string_maps_equal(c.metadata_raw, c2.metadata_raw)?
+                        {
+                            fail .ConflictingChannel { channel_id: c.id }
+                        }
+                    }
+                }
+            }
+        } else {
+            let _ = parse_record(raw.opcode, raw.body)?
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Stack-Allocated O(1) Channel Topic Cache (Zero Heap Allocations)
+// ---------------------------------------------------------------------------
+
+/// Direct-mapped stack cache for O(1) zero-allocation `channel_id -> topic` lookup
+/// covering channel IDs `0..64` directly in fixed arrays, with automatic fallback
+/// to `SummaryView.find_channel` for IDs `>= 64`.
+@derive(Copy)
+pub struct ChannelTopicCache {
+    priv file_buf: [u8]
+    priv summary_start: u64
+    priv summary_end: u64
+    priv present: [u8; 64]
+    priv topic_start: [u64; 64]
+    priv topic_len: [u64; 64]
+}
+
+/// Creates an empty `ChannelTopicCache` bound to `summary`.
+pub fn ChannelTopicCache.empty(summary: SummaryView) -> ChannelTopicCache {
+    ChannelTopicCache {
+        file_buf: summary.file_buf,
+        summary_start: summary.start,
+        summary_end: summary.end,
+        present: [0u8; 64],
+        topic_start: [0u64; 64],
+        topic_len: [0u64; 64],
+    }
+}
+
+/// Registers a channel record encountered at `body_offset` inside `file_buf` into the O(1) cache.
+/// Inside `Channel (0x04)`: `id(2) + schema_id(2) + topic_len(4) + topic[topic_len]`.
+@inline
+pub fn ChannelTopicCache.register(mut cache: ChannelTopicCache, entry: SummaryChannelEntry) {
+    let cid: u64 = entry.channel.id.to_u64()
+    if cid < 64u64 {
+        cache.present[cid] = 1u8
+        cache.topic_start[cid] = entry.body_offset + 8u64
+        cache.topic_len[cid] = entry.channel.topic.len()
+    }
+}
+
+/// Builds a populated `ChannelTopicCache` from all channels in `summary` (zero heap allocations).
+pub fn ChannelTopicCache.from_summary(summary: SummaryView) -> ChannelTopicCache fails { McapError } {
+    let cache: ChannelTopicCache = ChannelTopicCache.empty(summary)
+    let it: SummaryChannelIter = summary.channels()
+    loop {
+        let .Some(entry) = it.next_with_offset()? else { break }
+        cache.register(entry)
+    }
+    cache
+}
+
+/// Looks up the UTF-8 topic byte slice for `channel_id` in O(1) for `channel_id < 64`
+/// (with zero-allocation fallback to `SummaryView.find_channel` for larger IDs).
+@inline
+pub fn ChannelTopicCache.topic(cache: ChannelTopicCache, channel_id: u16) -> Option<[u8]> from { cache } fails { McapError } {
+    let cid: u64 = channel_id.to_u64()
+    if cid < 64u64 {
+        if cache.present[cid] != 0u8 {
+            let s: u64 = cache.topic_start[cid]
+            let l: u64 = cache.topic_len[cid]
+            return .Some(cache.file_buf[s..s + l])
+        }
+        return .None
+    }
+    let pos: u64 = cache.summary_start
+    while pos < cache.summary_end {
+        let rem: u64 = cache.summary_end - pos
+        if rem < RECORD_HEADER_LEN {
+            fail .Truncated { needed: RECORD_HEADER_LEN, available: rem }
+        }
+        let op: u8 = cache.file_buf[pos]
+        if op == 0x00u8 {
+            fail .InvalidOpcode { opcode: op }
+        }
+        let rlen: u64 = std.bytes.load_u64_le(cache.file_buf, pos + 1u64)
+        let bstart: u64 = pos + RECORD_HEADER_LEN
+        if rlen > cache.summary_end - bstart {
+            fail .InvalidRecordLength { opcode: op, declared: rlen, available: cache.summary_end - bstart }
+        }
+        let bend: u64 = bstart + rlen
+        if op == OP_CHANNEL {
+            let c: ChannelRecord = parse_channel(cache.file_buf[bstart..bend])?
+            if c.id == channel_id {
+                return .Some(c.topic)
+            }
+        }
+        pos = bend
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// MessageIter (Zero-Alloc Uncompressed Chunk + Top-Level Message Stream)
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation streaming iterator over all `Message (0x05)` records in the Data section,
+/// transparently descending into uncompressed (`""`) `Chunk (0x06)` records.
+///
+/// Stops cleanly at the top-level `DataEnd (0x0F)` record (ignoring any stray `DataEnd`
+/// inside a chunk, matching Foxglove `mcap 0.26.0` semantics). When `validate_chunk_crcs`
+/// is `true`, verifies each chunk's `uncompressed_crc` before emitting messages from it.
+@derive(Copy)
+pub struct MessageIter {
+    priv buf: [u8]
+    priv outer_pos: u64
+    priv inner_pos: u64
+    priv inner_end: u64
+    priv in_chunk: bool
+    priv done: bool
+    priv validate_chunk_crcs: bool
+}
+
+/// Creates a `MessageIter` over a top-level `RawRecordIter`.
+@inline(always)
+pub fn MessageIter.new(data_records: RawRecordIter, validate_chunk_crcs: bool) -> MessageIter {
+    MessageIter {
+        buf: data_records.buf,
+        outer_pos: data_records.pos,
+        inner_pos: 0u64,
+        inner_end: 0u64,
+        in_chunk: false,
+        done: false,
+        validate_chunk_crcs,
+    }
+}
+
+/// Advances to the next `MessageRecord` in file order without heap allocations.
+pub fn MessageIter.next(mut it: MessageIter) -> Option<MessageRecord> from { it } fails { McapError } {
+    if it.done {
+        return .None
+    }
+    loop {
+        if it.in_chunk {
+            if it.inner_pos >= it.inner_end {
+                it.in_chunk = false
+                continue
+            }
+            let irem: u64 = it.inner_end - it.inner_pos
+            if irem < RECORD_HEADER_LEN {
+                fail .Truncated { needed: RECORD_HEADER_LEN, available: irem }
+            }
+            let iop: u8 = it.buf[it.inner_pos]
+            if iop == 0x00u8 {
+                fail .InvalidOpcode { opcode: iop }
+            }
+            let ilen: u64 = std.bytes.load_u64_le(it.buf, it.inner_pos + 1u64)
+            let ibstart: u64 = it.inner_pos + RECORD_HEADER_LEN
+            let iavail: u64 = it.inner_end - ibstart
+            if ilen > iavail {
+                fail .InvalidRecordLength { opcode: iop, declared: ilen, available: iavail }
+            }
+            let ibend: u64 = ibstart + ilen
+            it.inner_pos = ibend
+            if iop == OP_MESSAGE {
+                return .Some(parse_message(it.buf[ibstart..ibend])?)
+            } else if iop == OP_SCHEMA {
+                let s: SchemaRecord = parse_schema(it.buf[ibstart..ibend])?
+                if s.id == 0u16 {
+                    fail .InvalidSchemaId
+                }
+            } else if iop == OP_CHANNEL {
+                let _ = parse_channel(it.buf[ibstart..ibend])?
+            }
+            continue
+        }
+
+        let out_len: u64 = it.buf.len()
+        if it.outer_pos >= out_len {
+            it.done = true
+            return .None
+        }
+        let orem: u64 = out_len - it.outer_pos
+        if orem < RECORD_HEADER_LEN {
+            fail .Truncated { needed: RECORD_HEADER_LEN, available: orem }
+        }
+        let oop: u8 = it.buf[it.outer_pos]
+        if oop == 0x00u8 {
+            fail .InvalidOpcode { opcode: oop }
+        }
+        let olen: u64 = std.bytes.load_u64_le(it.buf, it.outer_pos + 1u64)
+        let obstart: u64 = it.outer_pos + RECORD_HEADER_LEN
+        let oavail: u64 = out_len - obstart
+        if olen > oavail {
+            fail .InvalidRecordLength { opcode: oop, declared: olen, available: oavail }
+        }
+        let obend: u64 = obstart + olen
+        it.outer_pos = obend
+
+        if oop == OP_MESSAGE {
+            return .Some(parse_message(it.buf[obstart..obend])?)
+        } else if oop == OP_CHUNK {
+            let chunk: ChunkRecord = parse_chunk(it.buf[obstart..obend])?
+            if !chunk.is_uncompressed() {
+                fail .UnsupportedCompression { len: chunk.compression.len() }
+            }
+            if it.validate_chunk_crcs {
+                chunk.verify_uncompressed_crc()?
+            }
+            // For compression == "", chunk records begin at obstart + 40 (8+8+8+4+4+0+8).
+            let rec_start: u64 = obstart + 40u64
+            let rec_end: u64 = rec_start + chunk.compressed_size
+            it.inner_pos = rec_start
+            it.inner_end = rec_end
+            it.in_chunk = true
+        } else if oop == OP_DATA_END {
+            it.done = true
+            return .None
+        } else if oop == OP_SCHEMA {
+            let s: SchemaRecord = parse_schema(it.buf[obstart..obend])?
+            if s.id == 0u16 {
+                fail .InvalidSchemaId
+            }
+        } else if oop == OP_CHANNEL {
+            let _ = parse_channel(it.buf[obstart..obend])?
+        }
+    }
+}

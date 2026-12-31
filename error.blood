@@ -1,0 +1,388 @@
+/// Zero-allocation MCAP v0 constants, record opcodes, error taxonomy (`McapError`),
+/// RFC 3629 UTF-8 validator, and checked binary readers shared across `mcap_robotics`.
+///
+/// Every error variant is `@derive(Copy, Eq, Show)` so zero-allocation views and
+/// `@budget(max_heap_allocs: 0)` callers stay heap-free on both success and error paths.
+namespace mcap_robotics
+
+// ---------------------------------------------------------------------------
+// Framing Constants & Official MCAP v0 Record Opcodes (0x01..=0x0F)
+// ---------------------------------------------------------------------------
+
+/// 8-byte Foxglove MCAP v0 leading & trailing magic signature (`\x89MCAP0\r\n`).
+pub const MCAP_MAGIC: [u8; 8] = [
+    0x89u8, 0x4Du8, 0x43u8, 0x41u8, 0x50u8, 0x30u8, 0x0Du8, 0x0Au8,
+]
+
+/// Byte length of the leading and trailing MCAP magic markers.
+pub const MCAP_MAGIC_LEN: u64 = 8u64
+
+/// Byte length of every MCAP record framing prefix (`opcode: u8` + `length: u64 LE`).
+pub const RECORD_HEADER_LEN: u64 = 9u64
+
+/// Fixed body size of a canonical `Footer` record (`summary_start` + `summary_offset_start` + `summary_crc`).
+pub const FOOTER_BODY_LEN: u64 = 20u64
+
+/// Total byte size of a canonical `Footer` record (`9` framing + `20` body).
+pub const FOOTER_RECORD_LEN: u64 = 29u64
+
+/// Minimum possible valid MCAP v0 file length (`8` magic + `29` footer + `8` magic).
+pub const MIN_FILE_LEN: u64 = 45u64
+
+/// Fixed byte size of a `Message` record header (`channel_id` + `sequence` + `log_time` + `publish_time`).
+pub const MESSAGE_HEADER_LEN: u64 = 22u64
+
+/// Fixed byte size of a `DataEnd` record body (`data_section_crc: u32`).
+pub const DATA_END_BODY_LEN: u64 = 4u64
+
+/// Fixed byte size of a `SummaryOffset` record body (`group_opcode: u8` + `group_start: u64` + `group_length: u64`).
+pub const SUMMARY_OFFSET_BODY_LEN: u64 = 17u64
+
+/// Fixed byte size of a `MessageIndex` entry (`log_time: u64` + `offset: u64`).
+pub const MESSAGE_INDEX_ENTRY_LEN: u64 = 16u64
+
+/// Fixed byte size of a `Map<u16, u64>` entry (`u16` + `u64`).
+pub const U16_U64_ENTRY_LEN: u64 = 10u64
+
+/// Official MCAP v0 record opcodes (`0x01..=0x0F`).
+pub const OP_HEADER: u8 = 0x01u8
+pub const OP_FOOTER: u8 = 0x02u8
+pub const OP_SCHEMA: u8 = 0x03u8
+pub const OP_CHANNEL: u8 = 0x04u8
+pub const OP_MESSAGE: u8 = 0x05u8
+pub const OP_CHUNK: u8 = 0x06u8
+pub const OP_MESSAGE_INDEX: u8 = 0x07u8
+pub const OP_CHUNK_INDEX: u8 = 0x08u8
+pub const OP_ATTACHMENT: u8 = 0x09u8
+pub const OP_ATTACHMENT_INDEX: u8 = 0x0Au8
+pub const OP_STATISTICS: u8 = 0x0Bu8
+pub const OP_METADATA: u8 = 0x0Cu8
+pub const OP_METADATA_INDEX: u8 = 0x0Du8
+pub const OP_SUMMARY_OFFSET: u8 = 0x0Eu8
+pub const OP_DATA_END: u8 = 0x0Fu8
+
+/// First opcode reserved for application-defined private records (`0x80..=0xFF`).
+pub const OP_PRIVATE_MIN: u8 = 0x80u8
+
+/// Maximum allowed number of schemas in a single MCAP file (`u16` excluding `0`).
+pub const MAX_SCHEMAS: u64 = 65535u64
+
+/// Maximum allowed number of channels in a single MCAP file (`u16`).
+pub const MAX_CHANNELS: u64 = 65536u64
+
+/// Default `Header.library` identifier written by `McapWriter`.
+pub const DEFAULT_LIBRARY: str = "mcap-robotics-blood/0.1.0"
+
+// ---------------------------------------------------------------------------
+// Error Taxonomy
+// ---------------------------------------------------------------------------
+
+/// All recoverable parsing, validation, decompression, and writing errors for MCAP v0 files.
+@derive(Copy, Eq, Show)
+pub enum McapError {
+    /// Input buffer ended before the required byte count was available.
+    Truncated { pub needed: u64, pub available: u64 }
+    /// Checked unsigned integer arithmetic overflowed `u64` or format bounds.
+    IntegerOverflow
+    /// Leading 8-byte magic did not equal `\x89MCAP0\r\n`.
+    BadLeadingMagic
+    /// Trailing 8-byte magic did not equal `\x89MCAP0\r\n`.
+    BadTrailingMagic
+    /// Expected `Footer (0x02)` record of length 20 immediately before trailing magic.
+    BadFooter { pub found_opcode: u8, pub found_len: u64 }
+    /// Expected `Header (0x01)` as the first record after the leading magic.
+    BadHeader { pub found_opcode: u8 }
+    /// Encountered reserved invalid opcode `0x00`.
+    InvalidOpcode { pub opcode: u8 }
+    /// Declared record payload length exceeded remaining bytes in the buffer or chunk.
+    InvalidRecordLength { pub opcode: u8, pub declared: u64, pub available: u64 }
+    /// A length-prefixed MCAP `String` contained invalid UTF-8 bytes.
+    InvalidUtf8 { pub offset: u64 }
+    /// A length-prefixed `Map<K, V>` byte length exceeded remaining record bytes or ended mid-entry.
+    InvalidMapLength { pub declared: u64, pub available: u64 }
+    /// A length-prefixed `Array<T>` byte length exceeded remaining record bytes or was not a multiple of element size.
+    InvalidArrayLength { pub declared: u64, pub available: u64 }
+    /// A serialized MCAP map contained duplicate keys.
+    DuplicateMapKey
+    /// A `Schema` record had `id == 0`, which is forbidden by the MCAP v0 specification.
+    InvalidSchemaId
+    /// `Schema.data` declared length exceeded remaining bytes in the `Schema` record.
+    BadSchemaLength { pub declared: u64, pub available: u64 }
+    /// `Chunk` header or `records` declared length exceeded remaining bytes in the `Chunk` record.
+    BadChunkLength { pub declared: u64, pub available: u64 }
+    /// `Attachment.data` declared length exceeded remaining bytes before the trailing 4-byte CRC.
+    BadAttachmentLength { pub declared: u64, pub available: u64 }
+    /// `Chunk.uncompressed_crc` did not match the IEEE CRC-32 of the uncompressed chunk records.
+    BadChunkCrc { pub saved: u32, pub calculated: u32 }
+    /// `DataEnd.data_section_crc` did not match the IEEE CRC-32 of bytes `0..data_end_offset`.
+    BadDataCrc { pub saved: u32, pub calculated: u32 }
+    /// `Footer.summary_crc` did not match the IEEE CRC-32 of the summary section through `summary_offset_start`.
+    BadSummaryCrc { pub saved: u32, pub calculated: u32 }
+    /// `Attachment.crc` did not match the IEEE CRC-32 of the preceding `Attachment` record fields.
+    BadAttachmentCrc { pub saved: u32, pub calculated: u32 }
+    /// `Chunk.compression` named a compression algorithm not supported by the requested decoder.
+    UnsupportedCompression { pub len: u64 }
+    /// LZ4 Frame stream was malformed, truncated, failed checksum, or exceeded the decompression bound.
+    DecompressionError { pub code: u8 }
+    /// An index offset or byte length pointed out of bounds or to the wrong record opcode.
+    BadIndex { pub offset: u64, pub length: u64 }
+    /// A `Message` or `MessageIndex` referenced an undeclared `channel_id`.
+    UnknownChannel { pub channel_id: u16 }
+    /// A `Channel` referenced an undeclared non-zero `schema_id`.
+    UnknownSchema { pub schema_id: u16 }
+    /// Two `Schema` records with the same `id` disagreed in `name`, `encoding`, or `data`.
+    ConflictingSchema { pub schema_id: u16 }
+    /// Two `Channel` records with the same `id` disagreed in `schema_id`, `topic`, `message_encoding`, or `metadata`.
+    ConflictingChannel { pub channel_id: u16 }
+    /// `McapWriter` method was called after `finish()` or in an invalid state.
+    InvalidWriterState
+    /// `McapWriter` received invalid input (e.g. non-UTF-8 or oversized field).
+    InvalidWriterInput
+    /// Attempted to register more than 65,535 distinct schemas.
+    TooManySchemas
+    /// Attempted to register more than 65,536 distinct channels.
+    TooManyChannels
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc Checked Arithmetic, Byte Comparisons & Binary Primitives
+// ---------------------------------------------------------------------------
+
+/// Checked `u64` addition failing with `McapError.IntegerOverflow`.
+@inline(always)
+pub fn checked_add_u64(a: u64, b: u64) -> u64 fails { McapError } {
+    if b > std.u64.MAX - a {
+        fail .IntegerOverflow
+    }
+    a + b
+}
+
+/// Checked `u64` addition returning `Option<u64>`.
+@inline(always)
+pub fn checked_add_opt(a: u64, b: u64) -> Option<u64> {
+    if b > std.u64.MAX - a {
+        .None
+    } else {
+        .Some(a + b)
+    }
+}
+
+/// Checks whether `slice` starts with the 8-byte MCAP v0 magic `\x89MCAP0\r\n`.
+@inline(always)
+pub fn has_mcap_magic_at(buf: [u8], pos: u64) -> bool {
+    if pos > buf.len() || buf.len() - pos < MCAP_MAGIC_LEN {
+        return false
+    }
+    buf[pos] == 0x89u8
+        && buf[pos + 1u64] == 0x4Du8
+        && buf[pos + 2u64] == 0x43u8
+        && buf[pos + 3u64] == 0x41u8
+        && buf[pos + 4u64] == 0x50u8
+        && buf[pos + 5u64] == 0x30u8
+        && buf[pos + 6u64] == 0x0Du8
+        && buf[pos + 7u64] == 0x0Au8
+}
+
+/// Constant-allocation byte-slice equality helper.
+@inline
+pub fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    let n: u64 = a.len()
+    if n != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Constant-allocation byte-slice equality against a string literal / `str`.
+@inline
+pub fn bytes_eq_str(a: [u8], s: str) -> bool {
+    let n: u64 = a.len()
+    if n != s.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        if a[i] != s.byte(i) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Zero-allocation lexicographic byte comparison: `< 0` if `a < b`, `0` if equal, `> 0` if `a > b`.
+@inline
+pub fn bytes_cmp(a: [u8], b: [u8]) -> i32 {
+    let na: u64 = a.len()
+    let nb: u64 = b.len()
+    let m: u64 = if na < nb { na } else { nb }
+    let i: u64 = 0u64
+    while i < m {
+        if a[i] < b[i] {
+            return -1i32
+        }
+        if a[i] > b[i] {
+            return 1i32
+        }
+        i += 1u64
+    }
+    if na < nb {
+        -1i32
+    } else if na > nb {
+        1i32
+    } else {
+        0i32
+    }
+}
+
+/// Zero-allocation RFC 3629 UTF-8 validator (rejects surrogates, overlong encodings, and `> U+10FFFF`).
+pub fn is_valid_utf8(b: [u8]) -> bool {
+    let n: u64 = b.len()
+    let i: u64 = 0u64
+    while i < n {
+        let c0: u8 = b[i]
+        if c0 < 0x80u8 {
+            i += 1u64
+        } else if c0 >= 0xC2u8 && c0 <= 0xDFu8 {
+            if n - i < 2u64 {
+                return false
+            }
+            let c1: u8 = b[i + 1u64]
+            if (c1 & 0xC0u8) != 0x80u8 {
+                return false
+            }
+            i += 2u64
+        } else if c0 >= 0xE0u8 && c0 <= 0xEFu8 {
+            if n - i < 3u64 {
+                return false
+            }
+            let c1: u8 = b[i + 1u64]
+            let c2: u8 = b[i + 2u64]
+            if (c1 & 0xC0u8) != 0x80u8 || (c2 & 0xC0u8) != 0x80u8 {
+                return false
+            }
+            // Reject overlong 3-byte sequences (E0 80..9F) and UTF-16 surrogates (ED A0..BF).
+            if c0 == 0xE0u8 && c1 < 0xA0u8 {
+                return false
+            }
+            if c0 == 0xEDu8 && c1 >= 0xA0u8 {
+                return false
+            }
+            i += 3u64
+        } else if c0 >= 0xF0u8 && c0 <= 0xF4u8 {
+            if n - i < 4u64 {
+                return false
+            }
+            let c1: u8 = b[i + 1u64]
+            let c2: u8 = b[i + 2u64]
+            let c3: u8 = b[i + 3u64]
+            if (c1 & 0xC0u8) != 0x80u8
+                || (c2 & 0xC0u8) != 0x80u8
+                || (c3 & 0xC0u8) != 0x80u8
+            {
+                return false
+            }
+            // Reject overlong 4-byte sequences (F0 80..8F) and code points > U+10FFFF (F4 90..BF).
+            if c0 == 0xF0u8 && c1 < 0x90u8 {
+                return false
+            }
+            if c0 == 0xF4u8 && c1 >= 0x90u8 {
+                return false
+            }
+            i += 4u64
+        } else {
+            return false
+        }
+    }
+    true
+}
+
+/// Validates UTF-8 on `b`, failing with `McapError.InvalidUtf8 { offset: base_offset }` on error.
+@inline
+pub fn validate_utf8(b: [u8], base_offset: u64) -> () fails { McapError } {
+    if !is_valid_utf8(b) {
+        fail .InvalidUtf8 { offset: base_offset }
+    }
+}
+
+/// Reads a little-endian `u16` at `pos`, failing with `Truncated` if fewer than 2 bytes remain.
+@inline(always)
+pub fn read_u16_le(buf: [u8], pos: u64) -> u16 fails { McapError } {
+    if pos > buf.len() || buf.len() - pos < 2u64 {
+        let avail: u64 = if pos <= buf.len() { buf.len() - pos } else { 0u64 }
+        fail .Truncated { needed: 2u64, available: avail }
+    }
+    std.bytes.load_u16_le(buf, pos)
+}
+
+/// Reads a little-endian `u32` at `pos`, failing with `Truncated` if fewer than 4 bytes remain.
+@inline(always)
+pub fn read_u32_le(buf: [u8], pos: u64) -> u32 fails { McapError } {
+    if pos > buf.len() || buf.len() - pos < 4u64 {
+        let avail: u64 = if pos <= buf.len() { buf.len() - pos } else { 0u64 }
+        fail .Truncated { needed: 4u64, available: avail }
+    }
+    std.bytes.load_u32_le(buf, pos)
+}
+
+/// Reads a little-endian `u64` at `pos`, failing with `Truncated` if fewer than 8 bytes remain.
+@inline(always)
+pub fn read_u64_le(buf: [u8], pos: u64) -> u64 fails { McapError } {
+    if pos > buf.len() || buf.len() - pos < 8u64 {
+        let avail: u64 = if pos <= buf.len() { buf.len() - pos } else { 0u64 }
+        fail .Truncated { needed: 8u64, available: avail }
+    }
+    std.bytes.load_u64_le(buf, pos)
+}
+
+/// Result of reading a length-prefixed slice from a buffer, returning `(slice, next_pos)`.
+@derive(Copy)
+pub struct SliceAdvance {
+    pub bytes: [u8]
+    pub next_pos: u64
+}
+
+/// Reads an MCAP `String` (`u32 LE` byte length + validated UTF-8 bytes) at `pos`.
+@inline
+pub fn read_mcap_string(buf: [u8], pos: u64) -> SliceAdvance fails { McapError } {
+    let slen: u64 = read_u32_le(buf, pos)?.to_u64()
+    let start: u64 = pos + 4u64
+    let avail: u64 = buf.len() - start
+    if slen > avail {
+        fail .Truncated { needed: slen, available: avail }
+    }
+    let slice: [u8] = buf[start..start + slen]
+    validate_utf8(slice, start)?
+    SliceAdvance { bytes: slice, next_pos: start + slen }
+}
+
+/// Reads a `u32 LE` length-prefixed byte slice (without UTF-8 check) at `pos`.
+@inline
+pub fn read_u32_bytes(buf: [u8], pos: u64) -> SliceAdvance fails { McapError } {
+    let blen: u64 = read_u32_le(buf, pos)?.to_u64()
+    let start: u64 = pos + 4u64
+    let avail: u64 = buf.len() - start
+    if blen > avail {
+        fail .Truncated { needed: blen, available: avail }
+    }
+    SliceAdvance { bytes: buf[start..start + blen], next_pos: start + blen }
+}
+
+/// Returns `true` if `opcode` is one of the 15 official MCAP v0 opcodes (`0x01..=0x0F`).
+@inline(always)
+pub fn is_known_opcode(opcode: u8) -> bool {
+    opcode >= OP_HEADER && opcode <= OP_DATA_END
+}
+
+/// Returns `true` if `opcode` is in the application private range (`0x80..=0xFF`).
+@inline(always)
+pub fn is_private_opcode(opcode: u8) -> bool {
+    opcode >= OP_PRIVATE_MIN
+}

@@ -1,0 +1,973 @@
+/// Canonical Foxglove MCAP v0 in-memory writer (`McapWriter`), producing complete,
+/// spec-compliant MCAP v0 containers (`Header`, `Schema`, `Channel`, `Chunk` + `MessageIndex`,
+/// `Attachment`, `Metadata`, `DataEnd` with `data_section_crc`, grouped `Summary` with
+/// `Statistics` / `ChunkIndex` / `AttachmentIndex` / `MetadataIndex`, `SummaryOffset`,
+/// `Footer` with `summary_crc`, and trailing magic) 100% readable by Foxglove `mcap 0.26.0`.
+namespace mcap_robotics
+
+/// Borrowed UTF-8 key/value pair passed when declaring channel or file metadata.
+/// Accepts string literals directly (e.g. `KvPair { key: "frame_id", value: "base_link" }`).
+@derive(Copy)
+pub struct KvPair {
+    pub key: [u8]
+    pub value: [u8]
+}
+
+/// Configuration knobs for `McapWriter`.
+@derive(Copy, Eq, Show)
+pub struct McapWriterConfig {
+    /// Wrap `Schema`, `Channel`, and `Message` records into uncompressed `Chunk (0x06)` records.
+    pub use_chunks: bool
+    /// Auto-flush threshold in bytes for the active chunk (`0` = manual `flush_chunk()` only).
+    pub chunk_size: u64
+    /// Emit `MessageIndex (0x07)` records immediately after each flushed chunk.
+    pub write_message_indexes: bool
+    /// Emit the Summary section (`Schema`, `Channel`, `Statistics`, `*Index`).
+    pub write_summary: bool
+    /// Emit `SummaryOffset (0x0E)` records after the Summary section.
+    pub write_summary_offsets: bool
+    /// Compute and record `DataEnd.data_section_crc` (IEEE CRC-32).
+    pub calculate_data_crc: bool
+    /// Compute and record `Chunk.uncompressed_crc` (IEEE CRC-32).
+    pub calculate_chunk_crc: bool
+    /// Compute and record `Footer.summary_crc` (IEEE CRC-32).
+    pub calculate_summary_crc: bool
+    /// Compute and record `Attachment.crc` (IEEE CRC-32).
+    pub calculate_attachment_crc: bool
+}
+
+/// Returns canonical default `McapWriterConfig` (chunked 64 KiB, full indexes, all CRCs enabled).
+pub fn McapWriterConfig.default() -> McapWriterConfig {
+    McapWriterConfig {
+        use_chunks: true,
+        chunk_size: 65536u64,
+        write_message_indexes: true,
+        write_summary: true,
+        write_summary_offsets: true,
+        calculate_data_crc: true,
+        calculate_chunk_crc: true,
+        calculate_summary_crc: true,
+        calculate_attachment_crc: true,
+    }
+}
+
+/// Returns an unchunked `McapWriterConfig` (records written directly into the Data section).
+pub fn McapWriterConfig.unchunked() -> McapWriterConfig {
+    let cfg: McapWriterConfig = McapWriterConfig.default()
+    cfg.use_chunks = false
+    cfg.write_message_indexes = false
+    cfg
+}
+
+// ---------------------------------------------------------------------------
+// Internal Owned Bookkeeping Structs
+// ---------------------------------------------------------------------------
+
+priv struct OwnedKv {
+    key: Vec<u8>
+    value: Vec<u8>
+}
+
+priv struct OwnedSchema {
+    id: u16
+    name: Vec<u8>
+    encoding: Vec<u8>
+    data: Vec<u8>
+}
+
+priv struct OwnedChannel {
+    id: u16
+    schema_id: u16
+    topic: Vec<u8>
+    message_encoding: Vec<u8>
+    metadata: Vec<OwnedKv>
+    message_count: u64
+}
+
+@derive(Copy, Eq, Show)
+priv struct ChunkMsgRef {
+    channel_id: u16
+    log_time: u64
+    offset: u64
+}
+
+priv struct OwnedChunkIndex {
+    message_start_time: u64
+    message_end_time: u64
+    chunk_start_offset: u64
+    chunk_length: u64
+    mio_channel_ids: Vec<u16>
+    mio_offsets: Vec<u64>
+    message_index_length: u64
+    compression: Vec<u8>
+    compressed_size: u64
+    uncompressed_size: u64
+}
+
+priv struct OwnedAttachmentIndex {
+    offset: u64
+    length: u64
+    log_time: u64
+    create_time: u64
+    data_size: u64
+    name: Vec<u8>
+    media_type: Vec<u8>
+}
+
+priv struct OwnedMetadataIndex {
+    offset: u64
+    length: u64
+    name: Vec<u8>
+}
+
+/// Canonical in-memory MCAP v0 writer.
+pub struct McapWriter {
+    priv out: std.bytes.Bytes
+    priv cfg: McapWriterConfig
+    priv finished: bool
+
+    priv schemas: Vec<OwnedSchema>
+    priv channels: Vec<OwnedChannel>
+
+    priv chunk_buf: std.bytes.Bytes
+    priv chunk_msg_refs: Vec<ChunkMsgRef>
+    priv chunk_has_messages: bool
+    priv chunk_min_time: u64
+    priv chunk_max_time: u64
+
+    priv chunk_indexes: Vec<OwnedChunkIndex>
+    priv attachment_indexes: Vec<OwnedAttachmentIndex>
+    priv metadata_indexes: Vec<OwnedMetadataIndex>
+
+    priv total_messages: u64
+    priv has_messages: bool
+    priv min_log_time: u64
+    priv max_log_time: u64
+}
+
+// ---------------------------------------------------------------------------
+// Low-Level Serialization Helpers
+// ---------------------------------------------------------------------------
+
+priv fn clone_slice(src: [u8]) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity<u8>(src.len())
+    let i: u64 = 0u64
+    while i < src.len() {
+        v.push(src[i])
+        i += 1u64
+    }
+    v
+}
+
+priv fn push_magic(mut out: std.bytes.Bytes) {
+    let i: u64 = 0u64
+    while i < MCAP_MAGIC_LEN {
+        out.push_byte(MCAP_MAGIC[i])
+        i += 1u64
+    }
+}
+
+priv fn push_mcap_string_bytes(mut out: std.bytes.Bytes, s: [u8]) -> () fails { McapError } {
+    if s.len() > std.u32.MAX.to_u64() {
+        fail .InvalidWriterInput
+    }
+    out.push_u32_le(s.len().to_u32())
+    out.push_bytes(s)
+}
+
+priv fn push_record_frame(mut out: std.bytes.Bytes, opcode: u8, body: [u8]) {
+    out.push_byte(opcode)
+    out.push_u64_le(body.len())
+    out.push_bytes(body)
+}
+
+/// Validates, deduplicates, and lexicographically sorts key/value metadata pairs
+/// (matching Rust `BTreeMap<String, String>` canonical wire ordering).
+priv fn build_sorted_kv(entries: [KvPair]) -> Vec<OwnedKv> fails { McapError } {
+    let n: u64 = entries.len()
+    let order: Vec<u64> = Vec.with_capacity<u64>(n)
+    let i: u64 = 0u64
+    while i < n {
+        let kb: [u8] = entries[i].key
+        let vb: [u8] = entries[i].value
+        if !is_valid_utf8(kb) || !is_valid_utf8(vb) {
+            fail .InvalidWriterInput
+        }
+        let j: u64 = 0u64
+        while j < i {
+            if bytes_eq(entries[j].key, kb) {
+                fail .DuplicateMapKey
+            }
+            j += 1u64
+        }
+        order.push(i)
+        i += 1u64
+    }
+    // Insertion sort on index permutation (zero moves/borrows on OwnedKv).
+    let a: u64 = 1u64
+    while a < n {
+        let b: u64 = a
+        while b > 0u64 {
+            let idx_prev: u64 = order[b - 1u64]
+            let idx_curr: u64 = order[b]
+            if bytes_cmp(entries[idx_prev].key, entries[idx_curr].key) > 0i32 {
+                order[b - 1u64] = idx_curr
+                order[b] = idx_prev
+                b -= 1u64
+            } else {
+                break
+            }
+        }
+        a += 1u64
+    }
+    let res: Vec<OwnedKv> = Vec.with_capacity<OwnedKv>(n)
+    let k: u64 = 0u64
+    while k < n {
+        let idx: u64 = order[k]
+        res.push(OwnedKv {
+            key: clone_slice(entries[idx].key),
+            value: clone_slice(entries[idx].value),
+        })
+        k += 1u64
+    }
+    res
+}
+
+priv fn kv_list_equal(a: Vec<OwnedKv>, b: Vec<OwnedKv>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if !bytes_eq(a[i].key.view_of(), b[i].key.view_of())
+            || !bytes_eq(a[i].value.view_of(), b[i].value.view_of())
+        {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn push_string_map(mut out: std.bytes.Bytes, kvs: Vec<OwnedKv>) -> () fails { McapError } {
+    let byte_len: u64 = 0u64
+    let i: u64 = 0u64
+    while i < kvs.len() {
+        byte_len = checked_add_u64(byte_len, 8u64)?
+        byte_len = checked_add_u64(byte_len, kvs[i].key.len())?
+        byte_len = checked_add_u64(byte_len, kvs[i].value.len())?
+        i += 1u64
+    }
+    if byte_len > std.u32.MAX.to_u64() {
+        fail .InvalidWriterInput
+    }
+    out.push_u32_le(byte_len.to_u32())
+    let j: u64 = 0u64
+    while j < kvs.len() {
+        push_mcap_string_bytes(mut out, kvs[j].key.view_of())?
+        push_mcap_string_bytes(mut out, kvs[j].value.view_of())?
+        j += 1u64
+    }
+}
+
+priv fn encode_schema_record(
+    mut dst: std.bytes.Bytes,
+    id: u16,
+    name: [u8],
+    encoding: [u8],
+    data: [u8],
+) -> () fails { McapError } {
+    if data.len() > std.u32.MAX.to_u64() {
+        fail .InvalidWriterInput
+    }
+    let body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(
+        14u64 + name.len() + encoding.len() + data.len(),
+    )
+    body.push_u16_le(id)
+    push_mcap_string_bytes(mut body, name)?
+    push_mcap_string_bytes(mut body, encoding)?
+    body.push_u32_le(data.len().to_u32())
+    body.push_bytes(data)
+    push_record_frame(mut dst, OP_SCHEMA, body.view_of())
+}
+
+priv fn encode_channel_record(
+    mut dst: std.bytes.Bytes,
+    id: u16,
+    schema_id: u16,
+    topic: [u8],
+    message_encoding: [u8],
+    metadata: Vec<OwnedKv>,
+) -> () fails { McapError } {
+    let body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(
+        24u64 + topic.len() + message_encoding.len(),
+    )
+    body.push_u16_le(id)
+    body.push_u16_le(schema_id)
+    push_mcap_string_bytes(mut body, topic)?
+    push_mcap_string_bytes(mut body, message_encoding)?
+    push_string_map(mut body, metadata)?
+    push_record_frame(mut dst, OP_CHANNEL, body.view_of())
+}
+
+priv fn encode_message_record(
+    mut dst: std.bytes.Bytes,
+    channel_id: u16,
+    sequence: u32,
+    log_time: u64,
+    publish_time: u64,
+    data: [u8],
+) {
+    let body_len: u64 = MESSAGE_HEADER_LEN + data.len()
+    dst.push_byte(OP_MESSAGE)
+    dst.push_u64_le(body_len)
+    dst.push_u16_le(channel_id)
+    dst.push_u32_le(sequence)
+    dst.push_u64_le(log_time)
+    dst.push_u64_le(publish_time)
+    dst.push_bytes(data)
+}
+
+// ---------------------------------------------------------------------------
+// McapWriter Public API
+// ---------------------------------------------------------------------------
+
+/// Creates a new `McapWriter` with default configuration (`use_chunks = true`, 64 KiB chunks).
+pub fn McapWriter.new(profile: [u8], library: [u8]) -> McapWriter fails { McapError } {
+    McapWriter.with_config(profile, library, McapWriterConfig.default())?
+}
+
+/// Creates a new `McapWriter` with explicit `McapWriterConfig`, emitting leading magic + `Header`.
+pub fn McapWriter.with_config(
+    profile: [u8],
+    library: [u8],
+    cfg: McapWriterConfig,
+) -> McapWriter fails { McapError } {
+    if !is_valid_utf8(profile) || !is_valid_utf8(library) {
+        fail .InvalidWriterInput
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
+    push_magic(mut out)
+
+    let hbody: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8u64 + profile.len() + library.len())
+    push_mcap_string_bytes(mut hbody, profile)?
+    push_mcap_string_bytes(mut hbody, library)?
+    push_record_frame(mut out, OP_HEADER, hbody.view_of())
+
+    McapWriter {
+        out,
+        cfg,
+        finished: false,
+        schemas: [],
+        channels: [],
+        chunk_buf: std.bytes.Bytes.with_capacity(1024u64),
+        chunk_msg_refs: [],
+        chunk_has_messages: false,
+        chunk_min_time: 0u64,
+        chunk_max_time: 0u64,
+        chunk_indexes: [],
+        attachment_indexes: [],
+        metadata_indexes: [],
+        total_messages: 0u64,
+        has_messages: false,
+        min_log_time: 0u64,
+        max_log_time: 0u64,
+    }
+}
+
+/// Registers a `Schema (0x03)` and returns its non-zero `u16` ID.
+/// Identical `(name, encoding, data)` schemas are deduplicated and return their existing ID.
+pub fn McapWriter.add_schema(
+    mut w: McapWriter,
+    name: [u8],
+    encoding: [u8],
+    data: [u8],
+) -> u16 fails { McapError } {
+    if w.finished {
+        fail .InvalidWriterState
+    }
+    if !is_valid_utf8(name) || !is_valid_utf8(encoding) {
+        fail .InvalidWriterInput
+    }
+
+    let i: u64 = 0u64
+    while i < w.schemas.len() {
+        if bytes_eq(w.schemas[i].name.view_of(), name)
+            && bytes_eq(w.schemas[i].encoding.view_of(), encoding)
+            && bytes_eq(w.schemas[i].data.view_of(), data)
+        {
+            return w.schemas[i].id
+        }
+        i += 1u64
+    }
+
+    if w.schemas.len() >= MAX_SCHEMAS {
+        fail .TooManySchemas
+    }
+    let id: u16 = (w.schemas.len() + 1u64).to_u16()
+    if w.cfg.use_chunks {
+        encode_schema_record(mut w.chunk_buf, id, name, encoding, data)?
+    } else {
+        encode_schema_record(mut w.out, id, name, encoding, data)?
+    }
+
+    w.schemas.push(OwnedSchema {
+        id,
+        name: clone_slice(name),
+        encoding: clone_slice(encoding),
+        data: clone_slice(data),
+    })
+    id
+}
+
+/// Registers a `Channel (0x04)` bound to `schema_id` (`0` = schemaless) and returns its `u16` ID.
+/// Identical `(schema_id, topic, message_encoding, metadata)` channels are deduplicated.
+pub fn McapWriter.add_channel(
+    mut w: McapWriter,
+    schema_id: u16,
+    topic: [u8],
+    message_encoding: [u8],
+    metadata: [KvPair],
+) -> u16 fails { McapError } {
+    if w.finished {
+        fail .InvalidWriterState
+    }
+    if !is_valid_utf8(topic) || !is_valid_utf8(message_encoding) {
+        fail .InvalidWriterInput
+    }
+
+    if schema_id != 0u16 {
+        let found: bool = false
+        let si: u64 = 0u64
+        while si < w.schemas.len() {
+            if w.schemas[si].id == schema_id {
+                found = true
+                break
+            }
+            si += 1u64
+        }
+        if !found {
+            fail .UnknownSchema { schema_id }
+        }
+    }
+
+    let kvs: Vec<OwnedKv> = build_sorted_kv(metadata)?
+
+    let ci: u64 = 0u64
+    while ci < w.channels.len() {
+        if w.channels[ci].schema_id == schema_id
+            && bytes_eq(w.channels[ci].topic.view_of(), topic)
+            && bytes_eq(w.channels[ci].message_encoding.view_of(), message_encoding)
+            && kv_list_equal(w.channels[ci].metadata, kvs)
+        {
+            return w.channels[ci].id
+        }
+        ci += 1u64
+    }
+
+    if w.channels.len() >= MAX_CHANNELS - 1u64 {
+        fail .TooManyChannels
+    }
+    let id: u16 = (w.channels.len() + 1u64).to_u16()
+
+    if w.cfg.use_chunks {
+        encode_channel_record(mut w.chunk_buf, id, schema_id, topic, message_encoding, kvs)?
+    } else {
+        encode_channel_record(mut w.out, id, schema_id, topic, message_encoding, kvs)?
+    }
+
+    w.channels.push(OwnedChannel {
+        id,
+        schema_id,
+        topic: clone_slice(topic),
+        message_encoding: clone_slice(message_encoding),
+        metadata: kvs,
+        message_count: 0u64,
+    })
+    id
+}
+
+/// Appends a `Message (0x05)` record on a previously registered channel.
+pub fn McapWriter.write_message(
+    mut w: McapWriter,
+    channel_id: u16,
+    sequence: u32,
+    log_time: u64,
+    publish_time: u64,
+    data: [u8],
+) -> () fails { McapError } {
+    if w.finished {
+        fail .InvalidWriterState
+    }
+    let ch_idx: u64 = w.channels.len()
+    let i: u64 = 0u64
+    while i < w.channels.len() {
+        if w.channels[i].id == channel_id {
+            ch_idx = i
+            break
+        }
+        i += 1u64
+    }
+    if ch_idx == w.channels.len() {
+        fail .UnknownChannel { channel_id }
+    }
+
+    w.channels[ch_idx].message_count += 1u64
+    w.total_messages += 1u64
+    if !w.has_messages {
+        w.has_messages = true
+        w.min_log_time = log_time
+        w.max_log_time = log_time
+    } else {
+        if log_time < w.min_log_time {
+            w.min_log_time = log_time
+        }
+        if log_time > w.max_log_time {
+            w.max_log_time = log_time
+        }
+    }
+
+    if w.cfg.use_chunks {
+        let msg_offset: u64 = w.chunk_buf.len()
+        encode_message_record(mut w.chunk_buf, channel_id, sequence, log_time, publish_time, data)
+        if !w.chunk_has_messages {
+            w.chunk_has_messages = true
+            w.chunk_min_time = log_time
+            w.chunk_max_time = log_time
+        } else {
+            if log_time < w.chunk_min_time {
+                w.chunk_min_time = log_time
+            }
+            if log_time > w.chunk_max_time {
+                w.chunk_max_time = log_time
+            }
+        }
+        w.chunk_msg_refs.push(ChunkMsgRef { channel_id, log_time, offset: msg_offset })
+        if w.cfg.chunk_size > 0u64 && w.chunk_buf.len() >= w.cfg.chunk_size {
+            w.flush_chunk()?
+        }
+    } else {
+        encode_message_record(mut w.out, channel_id, sequence, log_time, publish_time, data)
+    }
+}
+
+/// Flushes the currently buffered chunk (if non-empty) as an uncompressed `Chunk (0x06)`
+/// followed by per-channel `MessageIndex (0x07)` records, and records a `ChunkIndex`.
+pub fn McapWriter.flush_chunk(mut w: McapWriter) -> () fails { McapError } {
+    if w.finished {
+        fail .InvalidWriterState
+    }
+    let raw_recs: [u8] = w.chunk_buf.view_of()
+    let rec_len: u64 = raw_recs.len()
+    if rec_len == 0u64 {
+        return ()
+    }
+
+    let crc: u32 = if w.cfg.calculate_chunk_crc {
+        crc32_ieee(raw_recs)
+    } else {
+        0u32
+    }
+    let start_t: u64 = if w.chunk_has_messages { w.chunk_min_time } else { 0u64 }
+    let end_t: u64 = if w.chunk_has_messages { w.chunk_max_time } else { 0u64 }
+
+    let chunk_start_offset: u64 = w.out.len()
+    let chunk_body_len: u64 = 40u64 + rec_len
+    w.out.push_byte(OP_CHUNK)
+    w.out.push_u64_le(chunk_body_len)
+    w.out.push_u64_le(start_t)
+    w.out.push_u64_le(end_t)
+    w.out.push_u64_le(rec_len)
+    w.out.push_u32_le(crc)
+    w.out.push_u32_le(0u32) // compression = ""
+    w.out.push_u64_le(rec_len)
+    w.out.push_bytes(raw_recs)
+    let chunk_length: u64 = w.out.len() - chunk_start_offset
+
+    let mio_cids: Vec<u16> = []
+    let mio_offs: Vec<u64> = []
+    let mi_section_start: u64 = w.out.len()
+
+    if w.cfg.write_message_indexes && w.chunk_msg_refs.len() > 0u64 {
+        let ci: u64 = 0u64
+        while ci < w.channels.len() {
+            let cid: u16 = w.channels[ci].id
+            let count: u64 = 0u64
+            let ri: u64 = 0u64
+            while ri < w.chunk_msg_refs.len() {
+                if w.chunk_msg_refs[ri].channel_id == cid {
+                    count += 1u64
+                }
+                ri += 1u64
+            }
+            if count > 0u64 {
+                let mi_off: u64 = w.out.len()
+                let arr_bytes: u64 = count * MESSAGE_INDEX_ENTRY_LEN
+                if arr_bytes > std.u32.MAX.to_u64() {
+                    fail .InvalidWriterInput
+                }
+                w.out.push_byte(OP_MESSAGE_INDEX)
+                w.out.push_u64_le(6u64 + arr_bytes)
+                w.out.push_u16_le(cid)
+                w.out.push_u32_le(arr_bytes.to_u32())
+                let rj: u64 = 0u64
+                while rj < w.chunk_msg_refs.len() {
+                    if w.chunk_msg_refs[rj].channel_id == cid {
+                        w.out.push_u64_le(w.chunk_msg_refs[rj].log_time)
+                        w.out.push_u64_le(w.chunk_msg_refs[rj].offset)
+                    }
+                    rj += 1u64
+                }
+                mio_cids.push(cid)
+                mio_offs.push(mi_off)
+            }
+            ci += 1u64
+        }
+    }
+
+    let message_index_length: u64 = w.out.len() - mi_section_start
+
+    w.chunk_indexes.push(OwnedChunkIndex {
+        message_start_time: start_t,
+        message_end_time: end_t,
+        chunk_start_offset,
+        chunk_length,
+        mio_channel_ids: mio_cids,
+        mio_offsets: mio_offs,
+        message_index_length,
+        compression: [],
+        compressed_size: rec_len,
+        uncompressed_size: rec_len,
+    })
+
+    w.chunk_buf = std.bytes.Bytes.with_capacity(1024u64)
+    w.chunk_msg_refs = []
+    w.chunk_has_messages = false
+    w.chunk_min_time = 0u64
+    w.chunk_max_time = 0u64
+}
+
+/// Writes an `Attachment (0x09)` record (flushing any open chunk first) with IEEE CRC-32.
+pub fn McapWriter.write_attachment(
+    mut w: McapWriter,
+    log_time: u64,
+    create_time: u64,
+    name: [u8],
+    media_type: [u8],
+    data: [u8],
+) -> () fails { McapError } {
+    if w.finished {
+        fail .InvalidWriterState
+    }
+    if !is_valid_utf8(name) || !is_valid_utf8(media_type) {
+        fail .InvalidWriterInput
+    }
+    w.flush_chunk()?
+
+    let body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(
+        36u64 + name.len() + media_type.len() + data.len(),
+    )
+    body.push_u64_le(log_time)
+    body.push_u64_le(create_time)
+    push_mcap_string_bytes(mut body, name)?
+    push_mcap_string_bytes(mut body, media_type)?
+    body.push_u64_le(data.len())
+    body.push_bytes(data)
+
+    let crc: u32 = if w.cfg.calculate_attachment_crc {
+        crc32_ieee(body.view_of())
+    } else {
+        0u32
+    }
+    body.push_u32_le(crc)
+
+    let offset: u64 = w.out.len()
+    push_record_frame(mut w.out, OP_ATTACHMENT, body.view_of())
+    let length: u64 = w.out.len() - offset
+
+    w.attachment_indexes.push(OwnedAttachmentIndex {
+        offset,
+        length,
+        log_time,
+        create_time,
+        data_size: data.len(),
+        name: clone_slice(name),
+        media_type: clone_slice(media_type),
+    })
+}
+
+/// Writes a `Metadata (0x0C)` record (flushing any open chunk first).
+pub fn McapWriter.write_metadata(
+    mut w: McapWriter,
+    name: [u8],
+    entries: [KvPair],
+) -> () fails { McapError } {
+    if w.finished {
+        fail .InvalidWriterState
+    }
+    if !is_valid_utf8(name) {
+        fail .InvalidWriterInput
+    }
+    let kvs: Vec<OwnedKv> = build_sorted_kv(entries)?
+    w.flush_chunk()?
+
+    let body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64 + name.len())
+    push_mcap_string_bytes(mut body, name)?
+    push_string_map(mut body, kvs)?
+
+    let offset: u64 = w.out.len()
+    push_record_frame(mut w.out, OP_METADATA, body.view_of())
+    let length: u64 = w.out.len() - offset
+
+    w.metadata_indexes.push(OwnedMetadataIndex {
+        offset,
+        length,
+        name: clone_slice(name),
+    })
+}
+
+/// Writes a private application-defined record (`opcode >= 0x80`).
+pub fn McapWriter.write_private_record(
+    mut w: McapWriter,
+    opcode: u8,
+    data: [u8],
+) -> () fails { McapError } {
+    if w.finished {
+        fail .InvalidWriterState
+    }
+    if opcode < OP_PRIVATE_MIN {
+        fail .InvalidOpcode { opcode }
+    }
+    w.flush_chunk()?
+    push_record_frame(mut w.out, opcode, data)
+}
+
+/// Finalizes the MCAP file by flushing any pending chunk, writing `DataEnd`, the grouped
+/// `Summary` section, `SummaryOffset` records, `Footer` (with `summary_crc`), and trailing magic.
+pub fn McapWriter.finish(move w: McapWriter) -> Vec<u8> fails { McapError } {
+    if w.finished {
+        fail .InvalidWriterState
+    }
+    w.flush_chunk()?
+    w.finished = true
+
+    // 1. DataEnd (0x0F) with CRC-32 of bytes [0..data_end_offset]
+    let data_crc: u32 = if w.cfg.calculate_data_crc {
+        crc32_ieee(w.out.view_of())
+    } else {
+        0u32
+    }
+    w.out.push_byte(OP_DATA_END)
+    w.out.push_u64_le(DATA_END_BODY_LEN)
+    w.out.push_u32_le(data_crc)
+
+    // 2. Optional Summary section (grouped by opcode, matching Foxglove mcap 0.26.0 order)
+    let summary_section_start: u64 = w.out.len()
+    let summary_offsets: Vec<SummaryOffsetRecord> = []
+
+    if w.cfg.write_summary {
+        // Group 1: Schemas (0x03)
+        if w.schemas.len() > 0u64 {
+            let gstart: u64 = w.out.len()
+            let i: u64 = 0u64
+            while i < w.schemas.len() {
+                encode_schema_record(
+                    mut w.out,
+                    w.schemas[i].id,
+                    w.schemas[i].name.view_of(),
+                    w.schemas[i].encoding.view_of(),
+                    w.schemas[i].data.view_of(),
+                )?
+                i += 1u64
+            }
+            summary_offsets.push(SummaryOffsetRecord {
+                group_opcode: OP_SCHEMA,
+                group_start: gstart,
+                group_length: w.out.len() - gstart,
+            })
+        }
+
+        // Group 2: Channels (0x04)
+        if w.channels.len() > 0u64 {
+            let gstart: u64 = w.out.len()
+            let i: u64 = 0u64
+            while i < w.channels.len() {
+                encode_channel_record(
+                    mut w.out,
+                    w.channels[i].id,
+                    w.channels[i].schema_id,
+                    w.channels[i].topic.view_of(),
+                    w.channels[i].message_encoding.view_of(),
+                    w.channels[i].metadata,
+                )?
+                i += 1u64
+            }
+            summary_offsets.push(SummaryOffsetRecord {
+                group_opcode: OP_CHANNEL,
+                group_start: gstart,
+                group_length: w.out.len() - gstart,
+            })
+        }
+
+        // Group 3: Statistics (0x0B)
+        {
+            let gstart: u64 = w.out.len()
+            let active_channels: u64 = 0u64
+            let i: u64 = 0u64
+            while i < w.channels.len() {
+                if w.channels[i].message_count > 0u64 {
+                    active_channels += 1u64
+                }
+                i += 1u64
+            }
+            let cmc_bytes: u64 = active_channels * U16_U64_ENTRY_LEN
+            let sbody: std.bytes.Bytes = std.bytes.Bytes.with_capacity(46u64 + cmc_bytes)
+            sbody.push_u64_le(w.total_messages)
+            sbody.push_u16_le(w.schemas.len().to_u16())
+            sbody.push_u32_le(w.channels.len().to_u32())
+            sbody.push_u32_le(w.attachment_indexes.len().to_u32())
+            sbody.push_u32_le(w.metadata_indexes.len().to_u32())
+            sbody.push_u32_le(w.chunk_indexes.len().to_u32())
+            sbody.push_u64_le(if w.has_messages { w.min_log_time } else { 0u64 })
+            sbody.push_u64_le(if w.has_messages { w.max_log_time } else { 0u64 })
+            sbody.push_u32_le(cmc_bytes.to_u32())
+            let j: u64 = 0u64
+            while j < w.channels.len() {
+                if w.channels[j].message_count > 0u64 {
+                    sbody.push_u16_le(w.channels[j].id)
+                    sbody.push_u64_le(w.channels[j].message_count)
+                }
+                j += 1u64
+            }
+            push_record_frame(mut w.out, OP_STATISTICS, sbody.view_of())
+            summary_offsets.push(SummaryOffsetRecord {
+                group_opcode: OP_STATISTICS,
+                group_start: gstart,
+                group_length: w.out.len() - gstart,
+            })
+        }
+
+        // Group 4: ChunkIndexes (0x08)
+        if w.chunk_indexes.len() > 0u64 {
+            let gstart: u64 = w.out.len()
+            let i: u64 = 0u64
+            while i < w.chunk_indexes.len() {
+                let ci: OwnedChunkIndex = w.chunk_indexes[i]
+                let mio_bytes: u64 = ci.mio_channel_ids.len() * U16_U64_ENTRY_LEN
+                let cbody: std.bytes.Bytes = std.bytes.Bytes.with_capacity(
+                    64u64 + mio_bytes + ci.compression.len(),
+                )
+                cbody.push_u64_le(ci.message_start_time)
+                cbody.push_u64_le(ci.message_end_time)
+                cbody.push_u64_le(ci.chunk_start_offset)
+                cbody.push_u64_le(ci.chunk_length)
+                cbody.push_u32_le(mio_bytes.to_u32())
+                let m: u64 = 0u64
+                while m < ci.mio_channel_ids.len() {
+                    cbody.push_u16_le(ci.mio_channel_ids[m])
+                    cbody.push_u64_le(ci.mio_offsets[m])
+                    m += 1u64
+                }
+                cbody.push_u64_le(ci.message_index_length)
+                push_mcap_string_bytes(mut cbody, ci.compression.view_of())?
+                cbody.push_u64_le(ci.compressed_size)
+                cbody.push_u64_le(ci.uncompressed_size)
+                push_record_frame(mut w.out, OP_CHUNK_INDEX, cbody.view_of())
+                i += 1u64
+            }
+            summary_offsets.push(SummaryOffsetRecord {
+                group_opcode: OP_CHUNK_INDEX,
+                group_start: gstart,
+                group_length: w.out.len() - gstart,
+            })
+        }
+
+        // Group 5: AttachmentIndexes (0x0A)
+        if w.attachment_indexes.len() > 0u64 {
+            let gstart: u64 = w.out.len()
+            let i: u64 = 0u64
+            while i < w.attachment_indexes.len() {
+                let ai: OwnedAttachmentIndex = w.attachment_indexes[i]
+                let abody: std.bytes.Bytes = std.bytes.Bytes.with_capacity(
+                    48u64 + ai.name.len() + ai.media_type.len(),
+                )
+                abody.push_u64_le(ai.offset)
+                abody.push_u64_le(ai.length)
+                abody.push_u64_le(ai.log_time)
+                abody.push_u64_le(ai.create_time)
+                abody.push_u64_le(ai.data_size)
+                push_mcap_string_bytes(mut abody, ai.name.view_of())?
+                push_mcap_string_bytes(mut abody, ai.media_type.view_of())?
+                push_record_frame(mut w.out, OP_ATTACHMENT_INDEX, abody.view_of())
+                i += 1u64
+            }
+            summary_offsets.push(SummaryOffsetRecord {
+                group_opcode: OP_ATTACHMENT_INDEX,
+                group_start: gstart,
+                group_length: w.out.len() - gstart,
+            })
+        }
+
+        // Group 6: MetadataIndexes (0x0D)
+        if w.metadata_indexes.len() > 0u64 {
+            let gstart: u64 = w.out.len()
+            let i: u64 = 0u64
+            while i < w.metadata_indexes.len() {
+                let mi: OwnedMetadataIndex = w.metadata_indexes[i]
+                let mbody: std.bytes.Bytes = std.bytes.Bytes.with_capacity(20u64 + mi.name.len())
+                mbody.push_u64_le(mi.offset)
+                mbody.push_u64_le(mi.length)
+                push_mcap_string_bytes(mut mbody, mi.name.view_of())?
+                push_record_frame(mut w.out, OP_METADATA_INDEX, mbody.view_of())
+                i += 1u64
+            }
+            summary_offsets.push(SummaryOffsetRecord {
+                group_opcode: OP_METADATA_INDEX,
+                group_start: gstart,
+                group_length: w.out.len() - gstart,
+            })
+        }
+    }
+
+    let summary_section_end: u64 = w.out.len()
+    let summary_start: u64 = if summary_section_end > summary_section_start {
+        summary_section_start
+    } else {
+        0u64
+    }
+
+    // 3. Optional SummaryOffset section (0x0E)
+    let summary_offset_start: u64 = 0u64
+    if w.cfg.write_summary && w.cfg.write_summary_offsets && summary_offsets.len() > 0u64 {
+        summary_offset_start = summary_section_end
+        let i: u64 = 0u64
+        while i < summary_offsets.len() {
+            let so: SummaryOffsetRecord = summary_offsets[i]
+            w.out.push_byte(OP_SUMMARY_OFFSET)
+            w.out.push_u64_le(SUMMARY_OFFSET_BODY_LEN)
+            w.out.push_byte(so.group_opcode)
+            w.out.push_u64_le(so.group_start)
+            w.out.push_u64_le(so.group_length)
+            i += 1u64
+        }
+    }
+
+    // 4. Footer (0x02) + summary_crc covering [summary_section_start .. footer_pos + 25]
+    w.out.push_byte(OP_FOOTER)
+    w.out.push_u64_le(FOOTER_BODY_LEN)
+    w.out.push_u64_le(summary_start)
+    w.out.push_u64_le(summary_offset_start)
+
+    let summary_crc: u32 = if w.cfg.calculate_summary_crc {
+        let all: [u8] = w.out.view_of()
+        crc32_ieee(all[summary_section_start..all.len()])
+    } else {
+        0u32
+    }
+    w.out.push_u32_le(summary_crc)
+
+    // 5. Trailing Magic
+    push_magic(mut w.out)
+
+    w.out.into_vec()
+}

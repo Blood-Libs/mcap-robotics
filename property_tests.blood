@@ -1,0 +1,379 @@
+/// Zero-allocation `@budget(max_heap_allocs: 0)` proofs for `McapView`, `RawRecordIter`,
+/// `MessageIter`, `SummaryView`, `ChannelTopicCache`, and IEEE CRC-32 validation, plus
+/// `std.Tape` property tests and zero-trap fuzzing on arbitrary and mutated binary streams.
+namespace mcap_robotics
+
+// ---------------------------------------------------------------------------
+// 1. @budget(max_heap_allocs: 0) Proofs
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn zero_alloc_full_mcap_walk(buf: [u8]) -> u64 fails { McapError } {
+    let view: McapView = McapView.parse(buf)?
+    let hdr: HeaderRecord = view.header()?
+    let ftr: FooterRecord = view.footer()
+
+    view.verify_data_crc()?
+    view.verify_summary_crc()?
+
+    let acc: u64 = hdr.profile.len() + hdr.library.len()
+        + ftr.summary_start + ftr.summary_offset_start + ftr.summary_crc.to_u64()
+
+    // Walk all raw records without allocating
+    let raw_it: RawRecordIter = view.records()
+    loop {
+        let .Some(raw) = raw_it.next()? else { break }
+        acc = acc * 31u64 + raw.opcode.to_u64() + raw.body.len() + raw.file_offset
+    }
+
+    // Walk full Summary section, O(1) seeks, and topic cache without allocating
+    if view.summary() is .Some(sv) {
+        sv.validate()?
+        if sv.statistics()? is .Some(st) {
+            acc = acc * 31u64 + st.message_count + st.schema_count.to_u64()
+                + st.channel_count.to_u64() + st.chunk_count.to_u64()
+                + st.message_start_time + st.message_end_time
+            let cmc: ChannelCountIter = st.channel_message_counts()
+            loop {
+                let .Some(e) = cmc.next() else { break }
+                acc = acc * 31u64 + e.channel_id.to_u64() + e.message_count
+            }
+        }
+
+        let sit: SummarySchemaIter = sv.schemas()
+        loop {
+            let .Some(s) = sit.next()? else { break }
+            acc = acc * 31u64 + s.id.to_u64() + s.name.len() + s.encoding.len() + s.data.len()
+        }
+
+        let cache: ChannelTopicCache = ChannelTopicCache.empty(sv)
+        let cit: SummaryChannelIter = sv.channels()
+        loop {
+            let .Some(entry) = cit.next_with_offset()? else { break }
+            cache.register(entry)
+            let c: ChannelRecord = entry.channel
+            acc = acc * 31u64 + c.id.to_u64() + c.schema_id.to_u64() + c.topic.len()
+            let mit: MapEntryIter = c.metadata()
+            loop {
+                let .Some(kv) = mit.next()? else { break }
+                acc = acc * 31u64 + kv.key.len() + kv.value.len()
+            }
+        }
+
+        let ci_it: SummaryChunkIndexIter = sv.chunk_indexes()
+        loop {
+            let .Some(ci) = ci_it.next()? else { break }
+            acc = acc * 31u64 + ci.chunk_start_offset + ci.chunk_length + ci.compressed_data_offset()?
+            let ck: ChunkRecord = view.read_chunk_at(ci)?
+            ck.verify_uncompressed_crc()?
+            let mio: ChannelOffsetIter = ci.message_index_offsets()
+            loop {
+                let .Some(me) = mio.next() else { break }
+                let mi: MessageIndexRecord = view.read_message_index_at(me.offset)?
+                let ent_it: MessageIndexIter = mi.entries()
+                if ent_it.next() is .Some(first_ent) {
+                    let sought: MessageRecord = view.seek_message(ci, first_ent)?
+                    acc = acc * 31u64 + sought.sequence.to_u64() + sought.data.len()
+                }
+            }
+        }
+
+        let ai_it: SummaryAttachmentIndexIter = sv.attachment_indexes()
+        loop {
+            let .Some(ai) = ai_it.next()? else { break }
+            let att: AttachmentRecord = view.read_attachment_at(ai)?
+            acc = acc * 31u64 + att.data.len() + att.crc.to_u64()
+        }
+
+        let mi_it: SummaryMetadataIndexIter = sv.metadata_indexes()
+        loop {
+            let .Some(mi) = mi_it.next()? else { break }
+            let md: MetadataRecord = view.read_metadata_at(mi)?
+            acc = acc * 31u64 + md.name.len() + md.metadata().count()?
+        }
+
+        // Stream all messages with checked chunk CRCs + O(1) topic cache lookup
+        let msg_it: MessageIter = view.messages_checked()
+        loop {
+            let .Some(m) = msg_it.next()? else { break }
+            acc = acc * 31u64 + m.channel_id.to_u64() + m.sequence.to_u64()
+                + m.log_time + m.publish_time + m.data.len()
+            if cache.topic(m.channel_id)? is .Some(t) {
+                acc = acc * 31u64 + t.len()
+            }
+        }
+    }
+
+    let so_it: SummaryOffsetIter = view.summary_offsets()
+    loop {
+        let .Some(so) = so_it.next()? else { break }
+        acc = acc * 31u64 + so.group_opcode.to_u64() + so.group_start + so.group_length
+    }
+
+    acc
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn zero_alloc_crc_check(buf: [u8]) -> u32 {
+    let direct: u32 = crc32_ieee(buf)
+    let h: Crc32Hasher = Crc32Hasher.new()
+    h.update(buf)
+    direct ^ h.finalize()
+}
+
+test "budget_zero_heap_allocs_full_mcap_pipeline" {
+    let cfg: McapWriterConfig = McapWriterConfig.default()
+    cfg.chunk_size = 512u64
+    let w: McapWriter = McapWriter.with_config("ros2", DEFAULT_LIBRARY, cfg)?
+    let s1: u16 = w.add_schema("sensor_msgs/msg/PointCloud2", "ros2msg", "uint32 height\n")?
+    let s2: u16 = w.add_schema("sensor_msgs/msg/Imu", "ros2msg", "float64[3] gyro\n")?
+    let c1: u16 = w.add_channel(s1, "/lidar/points", "cdr", [
+        KvPair { key: "frame_id", value: "lidar_top" },
+        KvPair { key: "qos", value: "sensor_data" },
+    ])?
+    let c2: u16 = w.add_channel(s2, "/camera/imu", "cdr", [
+        KvPair { key: "frame_id", value: "imu_link" },
+    ])?
+    let c3: u16 = w.add_channel(0u16, "/cmd_vel", "cdr", [])?
+
+    let i: u32 = 0u32
+    while i < 40u32 {
+        let cid: u16 = if i % 3u32 == 0u32 { c1 } else if i % 3u32 == 1u32 { c2 } else { c3 }
+        let ts: u64 = 10_000_000u64 + i.to_u64() * 500_000u64
+        w.write_message(cid, i, ts, ts + 100u64, [
+            (i & 0xFFu32).to_u8(),
+            ((i * 11u32) & 0xFFu32).to_u8(),
+            0xAAu8,
+            0x55u8,
+            0x12u8,
+            0x34u8,
+        ])?
+        i += 1u32
+    }
+    w.write_attachment(50_000_000u64, 49_000_000u64, "extrinsics.json", "application/json", "{}")?
+    w.write_metadata("session", [KvPair { key: "robot", value: "atlas-1" }])?
+    let raw: Vec<u8> = w.finish()?
+
+    let digest: u64 = zero_alloc_full_mcap_walk(raw.view_of())?
+    assert digest != 0u64
+    assert zero_alloc_crc_check(raw.view_of()) == 0u32
+}
+
+// ---------------------------------------------------------------------------
+// 2. Tape Helpers
+// ---------------------------------------------------------------------------
+
+priv fn draw_bytes(mut t: std.Tape, max_len: u64) -> Vec<u8> {
+    let n: u64 = t.pick(max_len + 1u64)
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    let i: u64 = 0u64
+    while i < n {
+        out.push(t.pick(256u64).to_u8())
+        i += 1u64
+    }
+    out
+}
+
+priv fn draw_ascii(mut t: std.Tape, min_len: u64, max_len: u64) -> Vec<u8> {
+    let span: u64 = if max_len >= min_len { max_len - min_len + 1u64 } else { 1u64 }
+    let n: u64 = min_len + t.pick(span)
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    let i: u64 = 0u64
+    while i < n {
+        out.push((97u64 + t.pick(26u64)).to_u8())
+        i += 1u64
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// 3. Property & Fuzz Tests (`(seed: u64, mut t: std.Tape)`)
+// ---------------------------------------------------------------------------
+
+test "prop_crc32_split_and_hasher_equivalence" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for _ in 0u64..20u64 {
+        let data: Vec<u8> = draw_bytes(mut t, 96u64)
+        let n: u64 = data.len()
+        let split: u64 = if n > 0u64 { t.pick(n + 1u64) } else { 0u64 }
+        let full: u32 = crc32_ieee(data.view_of())
+        let c1: u32 = crc32_ieee(data.view_of()[0u64..split])
+        let c2: u32 = crc32_ieee_update(c1, data.view_of()[split..n])
+        assert c2 == full
+
+        let h: Crc32Hasher = Crc32Hasher.new()
+        h.update(data.view_of()[0u64..split])
+        h.update(data.view_of()[split..n])
+        assert h.finalize() == full
+    }
+}
+
+test "prop_mcap_writer_roundtrip_zero_alloc" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for _ in 0u64..12u64 {
+        let use_chunks: bool = t.pick(2u64) == 0u64
+        let cfg: McapWriterConfig = if use_chunks {
+            let c: McapWriterConfig = McapWriterConfig.default()
+            c.chunk_size = 64u64 + t.pick(256u64)
+            c
+        } else {
+            McapWriterConfig.unchunked()
+        }
+        let prof: Vec<u8> = draw_ascii(mut t, 1u64, 8u64)
+        let lib: Vec<u8> = draw_ascii(mut t, 1u64, 10u64)
+        let w: McapWriter = McapWriter.with_config(prof.view_of(), lib.view_of(), cfg)?
+
+        let sdata: Vec<u8> = draw_bytes(mut t, 24u64)
+        let sid: u16 = w.add_schema("pkg/Msg", "ros2msg", sdata.view_of())?
+        let k1: Vec<u8> = draw_ascii(mut t, 2u64, 6u64)
+        let v1: Vec<u8> = draw_ascii(mut t, 1u64, 8u64)
+        let cid1: u16 = w.add_channel(sid, "/a", "cdr", [KvPair { key: k1.view_of(), value: v1.view_of() }])?
+        let cid2: u16 = w.add_channel(0u16, "/b", "raw", [])?
+
+        let msg_n: u64 = 1u64 + t.pick(18u64)
+        let expected_payloads: Vec<Vec<u8>> = []
+        let expected_cids: Vec<u16> = []
+        let i: u64 = 0u64
+        while i < msg_n {
+            let cid: u16 = if t.pick(2u64) == 0u64 { cid1 } else { cid2 }
+            let payload: Vec<u8> = draw_bytes(mut t, 32u64)
+            let ts: u64 = 1000u64 + i * 100u64 + t.pick(50u64)
+            w.write_message(cid, i.to_u32(), ts, ts, payload.view_of())?
+            expected_payloads.push(payload)
+            expected_cids.push(cid)
+            i += 1u64
+        }
+
+        if t.pick(2u64) == 0u64 {
+            let att: Vec<u8> = draw_bytes(mut t, 32u64)
+            w.write_attachment(5000u64, 4900u64, "att.bin", "application/octet-stream", att.view_of())?
+        }
+        if t.pick(2u64) == 0u64 {
+            w.write_metadata("meta", [KvPair { key: "k", value: "v" }])?
+        }
+
+        let raw: Vec<u8> = w.finish()?
+        let view: McapView = McapView.parse(raw.view_of())?
+        assert bytes_eq(view.header()?.profile, prof.view_of())
+        assert bytes_eq(view.header()?.library, lib.view_of())
+        view.verify_data_crc()?
+        view.verify_summary_crc()?
+
+        let mit: MessageIter = view.messages_checked()
+        let seen: u64 = 0u64
+        loop {
+            let .Some(m) = mit.next()? else { break }
+            assert seen < msg_n
+            assert m.channel_id == expected_cids[seen]
+            assert m.sequence == seen.to_u32()
+            assert bytes_eq(m.data, expected_payloads[seen].view_of())
+            seen += 1u64
+        }
+        assert seen == msg_n
+
+        let _ = zero_alloc_full_mcap_walk(raw.view_of())?
+    }
+}
+
+priv fn fuzz_try_walk(slice: [u8]) -> Option<McapError> {
+    try {
+        let _ = zero_alloc_full_mcap_walk(slice)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+}
+
+priv fn fuzz_try_raw_iter(slice: [u8]) -> Option<McapError> {
+    try {
+        let it: RawRecordIter = RawRecordIter.new(slice, 0u64)
+        let steps: u64 = 0u64
+        while steps < 32u64 {
+            let .Some(r) = it.next()? else { break }
+            let _ = parse_record(r.opcode, r.body)?
+            steps += 1u64
+        }
+        .None
+    } catch {
+        e => .Some(e),
+    }
+}
+
+priv fn fuzz_try_record(op: u8, slice: [u8]) -> Option<McapError> {
+    try {
+        let _ = parse_record(op, slice)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+}
+
+priv fn fuzz_try_lz4(slice: [u8]) -> Option<McapError> {
+    try {
+        let _ = lz4_decompress_frame(slice, 2048u64)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+}
+
+test "prop_fuzz_arbitrary_bytes_zero_traps" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let completed: u64 = 0u64
+    for _ in 0u64..40u64 {
+        let garbage: Vec<u8> = draw_bytes(mut t, 128u64)
+        let slice: [u8] = garbage.view_of()
+
+        let _ = fuzz_try_walk(slice)
+        let _ = fuzz_try_raw_iter(slice)
+        let op: u8 = t.pick(18u64).to_u8()
+        let _ = fuzz_try_record(op, slice)
+        let _ = fuzz_try_lz4(slice)
+        completed += 1u64
+    }
+    assert completed == 40u64
+}
+
+test "prop_fuzz_mutated_valid_mcap_zero_traps" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let cfg: McapWriterConfig = McapWriterConfig.default()
+    cfg.chunk_size = 128u64
+    let w: McapWriter = McapWriter.with_config("ros2", "fuzz", cfg)?
+    let sid: u16 = w.add_schema("Msg", "ros2msg", "uint32 a")?
+    let cid: u16 = w.add_channel(sid, "/fuzz", "cdr", [KvPair { key: "k", value: "v" }])?
+    let i: u32 = 0u32
+    while i < 6u32 {
+        w.write_message(cid, i, 1000u64 + i.to_u64() * 10u64, 1000u64, [1u8, 2u8, 3u8, 4u8])?
+        i += 1u32
+    }
+    w.write_attachment(2000u64, 2000u64, "f.bin", "application/octet-stream", "data")?
+    w.write_metadata("m", [KvPair { key: "x", value: "y" }])?
+    let base: Vec<u8> = w.finish()?
+
+    let completed: u64 = 0u64
+    let rejected: u64 = 0u64
+    for _ in 0u64..30u64 {
+        let mut_buf: Vec<u8> = clone_slice(base.view_of())
+        let flips: u64 = 1u64 + t.pick(5u64)
+        let f: u64 = 0u64
+        while f < flips {
+            let idx: u64 = t.pick(mut_buf.len())
+            let mask: u8 = (1u64 + t.pick(255u64)).to_u8()
+            mut_buf[idx] = mut_buf[idx] ^ mask
+            f += 1u64
+        }
+        let end: u64 = if t.pick(3u64) == 0u64 {
+            t.pick(mut_buf.len() + 1u64)
+        } else {
+            mut_buf.len()
+        }
+        if fuzz_try_walk(mut_buf.view_of()[0u64..end]) is .Some(_) {
+            rejected += 1u64
+        }
+        completed += 1u64
+    }
+    assert completed == 30u64
+    assert rejected >= 20u64
+}

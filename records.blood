@@ -1,0 +1,1050 @@
+/// All 15 official Foxglove MCAP v0 record types (`0x01..=0x0F`), private/unknown records,
+/// and zero-allocation streaming iterators (`MapEntryIter`, `MessageIndexIter`,
+/// `ChannelOffsetIter`, `ChannelCountIter`) over borrowed `[u8]` slices.
+///
+/// Every record view and iterator is `@derive(Copy)` and allocates zero heap memory.
+namespace mcap_robotics
+
+// ---------------------------------------------------------------------------
+// Compression Classification & Raw Framing Record
+// ---------------------------------------------------------------------------
+
+/// Well-known MCAP chunk compression algorithms (`""`, `"lz4"`, `"zstd"`, `"zlib"`, or custom).
+@derive(Copy, Eq, Show)
+pub enum CompressionKind {
+    /// Empty string `""`: uncompressed chunk records (mandatory in MCAP v0).
+    None
+    /// `"lz4"`: LZ4 Frame format (`0x184D2204`).
+    Lz4
+    /// `"zstd"`: Zstandard frame format.
+    Zstd
+    /// `"zlib"`: RFC 1950 zlib stream.
+    Zlib
+    /// Any non-empty unrecognized compression identifier.
+    Other
+}
+
+/// Classifies an MCAP chunk `compression` UTF-8 byte slice.
+@inline
+pub fn classify_compression(name: [u8]) -> CompressionKind {
+    if name.len() == 0u64 {
+        .None
+    } else if bytes_eq_str(name, "lz4") {
+        .Lz4
+    } else if bytes_eq_str(name, "zstd") {
+        .Zstd
+    } else if bytes_eq_str(name, "zlib") {
+        .Zlib
+    } else {
+        .Other
+    }
+}
+
+/// Unparsed MCAP record frame `(opcode, body)` together with its byte offsets.
+@derive(Copy)
+pub struct RawRecord {
+    pub opcode: u8
+    pub file_offset: u64
+    pub body_offset: u64
+    pub body: [u8]
+}
+
+/// Total serialized byte length of this record frame (`9 + body.len()`).
+@inline(always)
+pub fn RawRecord.total_len(r: RawRecord) -> u64 {
+    RECORD_HEADER_LEN + r.body.len()
+}
+
+/// Parses this raw record into a typed `Record` (validating `Attachment` CRC if non-zero).
+@inline
+pub fn RawRecord.parse(r: RawRecord) -> Record fails { McapError } {
+    parse_record(r.opcode, r.body)?
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc Map & Index Iterators
+// ---------------------------------------------------------------------------
+
+/// A borrowed `(key, value)` UTF-8 pair from an MCAP `Map<string, string>`.
+@derive(Copy)
+pub struct MapEntry {
+    pub key: [u8]
+    pub value: [u8]
+}
+
+/// Zero-allocation iterator over a validated MCAP `Map<string, string>` payload
+/// (the inner bytes following the 4-byte `byte_len` prefix).
+@derive(Copy)
+pub struct MapEntryIter {
+    priv buf: [u8]
+    priv pos: u64
+}
+
+/// Constructs a `MapEntryIter` from raw map body bytes (excluding the 4-byte length prefix).
+@inline(always)
+pub fn MapEntryIter.new(raw_bytes: [u8]) -> MapEntryIter {
+    MapEntryIter { buf: raw_bytes, pos: 0u64 }
+}
+
+/// Returns `true` when all map entries have been consumed.
+@inline(always)
+pub fn MapEntryIter.is_empty(it: MapEntryIter) -> bool {
+    it.pos >= it.buf.len()
+}
+
+/// Advances to the next `(key, value)` pair, validating lengths and UTF-8.
+pub fn MapEntryIter.next(mut it: MapEntryIter) -> Option<MapEntry> fails { McapError } {
+    let n: u64 = it.buf.len()
+    if it.pos >= n {
+        return .None
+    }
+    let k: SliceAdvance = read_mcap_string(it.buf, it.pos)?
+    let v: SliceAdvance = read_mcap_string(it.buf, k.next_pos)?
+    it.pos = v.next_pos
+    .Some(MapEntry { key: k.bytes, value: v.bytes })
+}
+
+/// Looks up `target_key` inside a raw `Map<string, string>` slice without allocating.
+pub fn find_in_string_map(raw: [u8], target_key: [u8]) -> Option<[u8]> from { raw } fails { McapError } {
+    let pos: u64 = 0u64
+    let n: u64 = raw.len()
+    while pos < n {
+        let k: SliceAdvance = read_mcap_string(raw, pos)?
+        let v: SliceAdvance = read_mcap_string(raw, k.next_pos)?
+        pos = v.next_pos
+        if bytes_eq(k.bytes, target_key) {
+            return .Some(v.bytes)
+        }
+    }
+    .None
+}
+
+/// Looks up `target_key` linearly in the map without allocating.
+pub fn MapEntryIter.find(src: MapEntryIter, target_key: [u8]) -> Option<[u8]> from { src } fails { McapError } {
+    let pos: u64 = src.pos
+    let n: u64 = src.buf.len()
+    while pos < n {
+        let k: SliceAdvance = read_mcap_string(src.buf, pos)?
+        let v: SliceAdvance = read_mcap_string(src.buf, k.next_pos)?
+        pos = v.next_pos
+        if bytes_eq(k.bytes, target_key) {
+            return .Some(v.bytes)
+        }
+    }
+    .None
+}
+
+/// Counts entries in the map without allocating.
+pub fn MapEntryIter.count(src: MapEntryIter) -> u64 fails { McapError } {
+    let it: MapEntryIter = src
+    let n: u64 = 0u64
+    loop {
+        let .Some(_) = it.next()? else { break }
+        n += 1u64
+    }
+    n
+}
+
+/// Validates a `Map<string, string>` slice for framing, UTF-8, and duplicate keys (zero-alloc).
+pub fn validate_string_map(raw: [u8]) -> () fails { McapError } {
+    let outer: MapEntryIter = MapEntryIter.new(raw)
+    loop {
+        let .Some(e1) = outer.next()? else { break }
+        let inner: MapEntryIter = outer
+        loop {
+            let .Some(e2) = inner.next()? else { break }
+            if bytes_eq(e1.key, e2.key) {
+                fail .DuplicateMapKey
+            }
+        }
+    }
+}
+
+/// Returns `true` if two validated `Map<string, string>` payloads contain the exact same key/value
+/// bindings (order-independent, zero-alloc).
+pub fn string_maps_equal(a: [u8], b: [u8]) -> bool fails { McapError } {
+    let ca: u64 = MapEntryIter.new(a).count()?
+    let cb: u64 = MapEntryIter.new(b).count()?
+    if ca != cb {
+        return false
+    }
+    let it_a: MapEntryIter = MapEntryIter.new(a)
+    loop {
+        let .Some(ea) = it_a.next()? else { break }
+        let it_b: MapEntryIter = MapEntryIter.new(b)
+        let matched: bool = false
+        loop {
+            let .Some(eb) = it_b.next()? else { break }
+            if bytes_eq(ea.key, eb.key) {
+                if !bytes_eq(ea.value, eb.value) {
+                    return false
+                }
+                matched = true
+                break
+            }
+        }
+        if !matched {
+            return false
+        }
+    }
+    true
+}
+
+/// Single `(log_time, offset)` entry from a `MessageIndex (0x07)` record.
+/// `offset` is relative to the start of the chunk's uncompressed `records` payload.
+@derive(Copy, Eq, Show)
+pub struct MessageIndexEntry {
+    pub log_time: u64
+    pub offset: u64
+}
+
+/// Zero-allocation iterator over `MessageIndex.records` (`Array<Tuple<u64, u64>>`).
+@derive(Copy)
+pub struct MessageIndexIter {
+    priv buf: [u8]
+    priv pos: u64
+}
+
+/// Constructs a `MessageIndexIter` over a validated multiple-of-16 byte slice.
+@inline(always)
+pub fn MessageIndexIter.new(raw_bytes: [u8]) -> MessageIndexIter {
+    MessageIndexIter { buf: raw_bytes, pos: 0u64 }
+}
+
+/// Total number of `(log_time, offset)` entries in the underlying buffer.
+@inline(always)
+pub fn MessageIndexIter.len(it: MessageIndexIter) -> u64 {
+    it.buf.len() / MESSAGE_INDEX_ENTRY_LEN
+}
+
+/// Remaining unread entries from the current cursor position.
+@inline(always)
+pub fn MessageIndexIter.remaining(it: MessageIndexIter) -> u64 {
+    if it.pos >= it.buf.len() {
+        0u64
+    } else {
+        (it.buf.len() - it.pos) / MESSAGE_INDEX_ENTRY_LEN
+    }
+}
+
+/// Random-access O(1) lookup of entry `index`.
+@inline
+pub fn MessageIndexIter.get(it: MessageIndexIter, index: u64) -> Option<MessageIndexEntry> {
+    let total: u64 = it.len()
+    if index >= total {
+        return .None
+    }
+    let off: u64 = index * MESSAGE_INDEX_ENTRY_LEN
+    .Some(MessageIndexEntry {
+        log_time: std.bytes.load_u64_le(it.buf, off),
+        offset: std.bytes.load_u64_le(it.buf, off + 8u64),
+    })
+}
+
+/// Advances to the next `(log_time, offset)` entry.
+@inline
+pub fn MessageIndexIter.next(mut it: MessageIndexIter) -> Option<MessageIndexEntry> {
+    if it.buf.len() - it.pos < MESSAGE_INDEX_ENTRY_LEN {
+        return .None
+    }
+    let entry: MessageIndexEntry = MessageIndexEntry {
+        log_time: std.bytes.load_u64_le(it.buf, it.pos),
+        offset: std.bytes.load_u64_le(it.buf, it.pos + 8u64),
+    }
+    it.pos += MESSAGE_INDEX_ENTRY_LEN
+    .Some(entry)
+}
+
+/// Single `(channel_id, offset)` entry from `ChunkIndex.message_index_offsets`.
+@derive(Copy, Eq, Show)
+pub struct ChannelOffsetEntry {
+    pub channel_id: u16
+    pub offset: u64
+}
+
+/// Zero-allocation iterator over `Map<u16, u64>` in `ChunkIndex.message_index_offsets`.
+@derive(Copy)
+pub struct ChannelOffsetIter {
+    priv buf: [u8]
+    priv pos: u64
+}
+
+/// Constructs a `ChannelOffsetIter` over a validated multiple-of-10 byte slice.
+@inline(always)
+pub fn ChannelOffsetIter.new(raw_bytes: [u8]) -> ChannelOffsetIter {
+    ChannelOffsetIter { buf: raw_bytes, pos: 0u64 }
+}
+
+/// Total number of `(channel_id, offset)` mappings.
+@inline(always)
+pub fn ChannelOffsetIter.len(it: ChannelOffsetIter) -> u64 {
+    it.buf.len() / U16_U64_ENTRY_LEN
+}
+
+/// Random-access O(1) lookup of entry `index`.
+@inline
+pub fn ChannelOffsetIter.get(it: ChannelOffsetIter, index: u64) -> Option<ChannelOffsetEntry> {
+    if index >= it.len() {
+        return .None
+    }
+    let off: u64 = index * U16_U64_ENTRY_LEN
+    .Some(ChannelOffsetEntry {
+        channel_id: std.bytes.load_u16_le(it.buf, off),
+        offset: std.bytes.load_u64_le(it.buf, off + 2u64),
+    })
+}
+
+/// Advances to the next `(channel_id, offset)` mapping.
+@inline
+pub fn ChannelOffsetIter.next(mut it: ChannelOffsetIter) -> Option<ChannelOffsetEntry> {
+    if it.buf.len() - it.pos < U16_U64_ENTRY_LEN {
+        return .None
+    }
+    let entry: ChannelOffsetEntry = ChannelOffsetEntry {
+        channel_id: std.bytes.load_u16_le(it.buf, it.pos),
+        offset: std.bytes.load_u64_le(it.buf, it.pos + 2u64),
+    }
+    it.pos += U16_U64_ENTRY_LEN
+    .Some(entry)
+}
+
+/// Finds the message-index file offset for `channel_id`, if present.
+pub fn ChannelOffsetIter.find(src: ChannelOffsetIter, channel_id: u16) -> Option<u64> {
+    let it: ChannelOffsetIter = src
+    loop {
+        let .Some(e) = it.next() else { break }
+        if e.channel_id == channel_id {
+            return .Some(e.offset)
+        }
+    }
+    .None
+}
+
+/// Single `(channel_id, message_count)` entry from `Statistics.channel_message_counts`.
+@derive(Copy, Eq, Show)
+pub struct ChannelCountEntry {
+    pub channel_id: u16
+    pub message_count: u64
+}
+
+/// Zero-allocation iterator over `Map<u16, u64>` in `Statistics.channel_message_counts`.
+@derive(Copy)
+pub struct ChannelCountIter {
+    priv buf: [u8]
+    priv pos: u64
+}
+
+/// Constructs a `ChannelCountIter` over a validated multiple-of-10 byte slice.
+@inline(always)
+pub fn ChannelCountIter.new(raw_bytes: [u8]) -> ChannelCountIter {
+    ChannelCountIter { buf: raw_bytes, pos: 0u64 }
+}
+
+/// Total number of `(channel_id, message_count)` entries.
+@inline(always)
+pub fn ChannelCountIter.len(it: ChannelCountIter) -> u64 {
+    it.buf.len() / U16_U64_ENTRY_LEN
+}
+
+/// Random-access O(1) lookup of entry `index`.
+@inline
+pub fn ChannelCountIter.get(it: ChannelCountIter, index: u64) -> Option<ChannelCountEntry> {
+    if index >= it.len() {
+        return .None
+    }
+    let off: u64 = index * U16_U64_ENTRY_LEN
+    .Some(ChannelCountEntry {
+        channel_id: std.bytes.load_u16_le(it.buf, off),
+        message_count: std.bytes.load_u64_le(it.buf, off + 2u64),
+    })
+}
+
+/// Advances to the next `(channel_id, message_count)` entry.
+@inline
+pub fn ChannelCountIter.next(mut it: ChannelCountIter) -> Option<ChannelCountEntry> {
+    if it.buf.len() - it.pos < U16_U64_ENTRY_LEN {
+        return .None
+    }
+    let entry: ChannelCountEntry = ChannelCountEntry {
+        channel_id: std.bytes.load_u16_le(it.buf, it.pos),
+        message_count: std.bytes.load_u64_le(it.buf, it.pos + 2u64),
+    }
+    it.pos += U16_U64_ENTRY_LEN
+    .Some(entry)
+}
+
+/// Finds the recorded message count for `channel_id`, if present.
+pub fn ChannelCountIter.find(src: ChannelCountIter, channel_id: u16) -> Option<u64> {
+    let it: ChannelCountIter = src
+    loop {
+        let .Some(e) = it.next() else { break }
+        if e.channel_id == channel_id {
+            return .Some(e.message_count)
+        }
+    }
+    .None
+}
+
+/// Validates a `Map<u16, u64>` slice for exact multiple-of-10 framing and unique keys.
+priv fn validate_u16_u64_map(raw: [u8]) -> () fails { McapError } {
+    let n: u64 = raw.len()
+    if n % U16_U64_ENTRY_LEN != 0u64 {
+        fail .InvalidMapLength { declared: n, available: n }
+    }
+    let count: u64 = n / U16_U64_ENTRY_LEN
+    let i: u64 = 0u64
+    while i < count {
+        let k1: u16 = std.bytes.load_u16_le(raw, i * U16_U64_ENTRY_LEN)
+        let j: u64 = i + 1u64
+        while j < count {
+            let k2: u16 = std.bytes.load_u16_le(raw, j * U16_U64_ENTRY_LEN)
+            if k1 == k2 {
+                fail .DuplicateMapKey
+            }
+            j += 1u64
+        }
+        i += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// All 15 Official MCAP v0 Record Structs (@derive(Copy), Zero-Alloc)
+// ---------------------------------------------------------------------------
+
+/// `Header (0x01)`: file profile (e.g. `"ros2"`, `"ros1"`) and writer library string.
+@derive(Copy)
+pub struct HeaderRecord {
+    pub profile: [u8]
+    pub library: [u8]
+}
+
+/// `Footer (0x02)`: summary offsets and `summary_crc` located immediately before trailing magic.
+@derive(Copy, Eq, Show)
+pub struct FooterRecord {
+    pub summary_start: u64
+    pub summary_offset_start: u64
+    pub summary_crc: u32
+}
+
+/// `Schema (0x03)`: message schema definition identified by a non-zero `u16` ID.
+@derive(Copy)
+pub struct SchemaRecord {
+    pub id: u16
+    pub name: [u8]
+    pub encoding: [u8]
+    pub data: [u8]
+}
+
+/// `Channel (0x04)`: pub/sub topic channel bound to an optional `Schema` (`schema_id == 0` = none).
+@derive(Copy)
+pub struct ChannelRecord {
+    pub id: u16
+    pub schema_id: u16
+    pub topic: [u8]
+    pub message_encoding: [u8]
+    pub metadata_raw: [u8]
+}
+
+/// Returns a zero-allocation iterator over this channel's `metadata` map.
+@inline(always)
+pub fn ChannelRecord.metadata(c: ChannelRecord) -> MapEntryIter {
+    MapEntryIter.new(c.metadata_raw)
+}
+
+/// Looks up a key in this channel's `metadata` map without allocating.
+@inline
+pub fn ChannelRecord.find_metadata(c: ChannelRecord, key: [u8]) -> Option<[u8]> from { c } fails { McapError } {
+    find_in_string_map(c.metadata_raw, key)?
+}
+
+/// `Message (0x05)`: single timestamped sensor/telemetry message on a channel.
+@derive(Copy)
+pub struct MessageRecord {
+    pub channel_id: u16
+    pub sequence: u32
+    pub log_time: u64
+    pub publish_time: u64
+    pub data: [u8]
+}
+
+/// `Chunk (0x06)`: batch of `Schema`, `Channel`, and `Message` records (uncompressed or compressed).
+@derive(Copy)
+pub struct ChunkRecord {
+    pub message_start_time: u64
+    pub message_end_time: u64
+    pub uncompressed_size: u64
+    pub uncompressed_crc: u32
+    pub compression: [u8]
+    pub compressed_size: u64
+    pub records: [u8]
+}
+
+/// Returns the classified compression algorithm for this chunk.
+@inline(always)
+pub fn ChunkRecord.compression_kind(c: ChunkRecord) -> CompressionKind {
+    classify_compression(c.compression)
+}
+
+/// Returns `true` when this chunk uses uncompressed (`""`) framing.
+@inline(always)
+pub fn ChunkRecord.is_uncompressed(c: ChunkRecord) -> bool {
+    c.compression.len() == 0u64
+}
+
+/// Validates `uncompressed_crc` on an uncompressed (`""`) chunk (no-op if `uncompressed_crc == 0`).
+pub fn ChunkRecord.verify_uncompressed_crc(c: ChunkRecord) -> () fails { McapError } {
+    if !c.is_uncompressed() {
+        fail .UnsupportedCompression { len: c.compression.len() }
+    }
+    if c.uncompressed_crc != 0u32 {
+        let calc: u32 = crc32_ieee(c.records)
+        if calc != c.uncompressed_crc {
+            fail .BadChunkCrc { saved: c.uncompressed_crc, calculated: calc }
+        }
+    }
+}
+
+/// `MessageIndex (0x07)`: timestamp-to-offset index for one channel inside the preceding chunk.
+@derive(Copy)
+pub struct MessageIndexRecord {
+    pub channel_id: u16
+    pub entries_raw: [u8]
+}
+
+/// Returns a zero-allocation iterator over `(log_time, offset)` entries.
+@inline(always)
+pub fn MessageIndexRecord.entries(mi: MessageIndexRecord) -> MessageIndexIter {
+    MessageIndexIter.new(mi.entries_raw)
+}
+
+/// Total number of message index entries.
+@inline(always)
+pub fn MessageIndexRecord.entry_count(mi: MessageIndexRecord) -> u64 {
+    mi.entries_raw.len() / MESSAGE_INDEX_ENTRY_LEN
+}
+
+/// `ChunkIndex (0x08)`: summary index pointing to a `Chunk` record and its `MessageIndex` records.
+@derive(Copy)
+pub struct ChunkIndexRecord {
+    pub message_start_time: u64
+    pub message_end_time: u64
+    pub chunk_start_offset: u64
+    pub chunk_length: u64
+    pub message_index_offsets_raw: [u8]
+    pub message_index_length: u64
+    pub compression: [u8]
+    pub compressed_size: u64
+    pub uncompressed_size: u64
+}
+
+/// Returns a zero-allocation iterator over `(channel_id, message_index_file_offset)` mappings.
+@inline(always)
+pub fn ChunkIndexRecord.message_index_offsets(ci: ChunkIndexRecord) -> ChannelOffsetIter {
+    ChannelOffsetIter.new(ci.message_index_offsets_raw)
+}
+
+/// Returns the classified compression algorithm recorded in this `ChunkIndex`.
+@inline(always)
+pub fn ChunkIndexRecord.compression_kind(ci: ChunkIndexRecord) -> CompressionKind {
+    classify_compression(ci.compression)
+}
+
+/// Computes the exact file byte offset of the chunk's compressed/uncompressed `records` payload.
+pub fn ChunkIndexRecord.compressed_data_offset(ci: ChunkIndexRecord) -> u64 fails { McapError } {
+    // 1 (op) + 8 (len) + 8 (start) + 8 (end) + 8 (uncomp_size) + 4 (crc) + 4 (comp_str_len) + comp.len + 8 (comp_size)
+    let hdr_bytes: u64 = checked_add_u64(49u64, ci.compression.len())?
+    checked_add_u64(ci.chunk_start_offset, hdr_bytes)?
+}
+
+/// `Attachment (0x09)`: arbitrary binary artifact (calibration, URDF, image, logs) with IEEE CRC-32.
+@derive(Copy)
+pub struct AttachmentRecord {
+    pub log_time: u64
+    pub create_time: u64
+    pub name: [u8]
+    pub media_type: [u8]
+    pub data: [u8]
+    pub crc: u32
+    /// Exact slice covered by `crc` (`body[0..data_end]`).
+    pub crc_covered: [u8]
+}
+
+/// Verifies `Attachment.crc` against `crc_covered` (no-op if `crc == 0`).
+pub fn AttachmentRecord.verify_crc(a: AttachmentRecord) -> () fails { McapError } {
+    if a.crc != 0u32 {
+        let calc: u32 = crc32_ieee(a.crc_covered)
+        if calc != a.crc {
+            fail .BadAttachmentCrc { saved: a.crc, calculated: calc }
+        }
+    }
+}
+
+/// `AttachmentIndex (0x0A)`: summary index pointing to an `Attachment` record in the data section.
+@derive(Copy)
+pub struct AttachmentIndexRecord {
+    pub offset: u64
+    pub length: u64
+    pub log_time: u64
+    pub create_time: u64
+    pub data_size: u64
+    pub name: [u8]
+    pub media_type: [u8]
+}
+
+/// `Statistics (0x0B)`: file-wide counts, timestamp bounds, and per-channel message counts.
+@derive(Copy)
+pub struct StatisticsRecord {
+    pub message_count: u64
+    pub schema_count: u16
+    pub channel_count: u32
+    pub attachment_count: u32
+    pub metadata_count: u32
+    pub chunk_count: u32
+    pub message_start_time: u64
+    pub message_end_time: u64
+    pub channel_message_counts_raw: [u8]
+}
+
+/// Returns a zero-allocation iterator over `(channel_id, message_count)` statistics entries.
+@inline(always)
+pub fn StatisticsRecord.channel_message_counts(st: StatisticsRecord) -> ChannelCountIter {
+    ChannelCountIter.new(st.channel_message_counts_raw)
+}
+
+/// `Metadata (0x0C)`: named `Map<string, string>` user metadata record.
+@derive(Copy)
+pub struct MetadataRecord {
+    pub name: [u8]
+    pub metadata_raw: [u8]
+}
+
+/// Returns a zero-allocation iterator over this metadata record's key/value entries.
+@inline(always)
+pub fn MetadataRecord.metadata(m: MetadataRecord) -> MapEntryIter {
+    MapEntryIter.new(m.metadata_raw)
+}
+
+/// Looks up a key in this metadata record without allocating.
+@inline
+pub fn MetadataRecord.find_metadata(m: MetadataRecord, key: [u8]) -> Option<[u8]> from { m } fails { McapError } {
+    find_in_string_map(m.metadata_raw, key)?
+}
+
+/// `MetadataIndex (0x0D)`: summary index pointing to a `Metadata` record in the data section.
+@derive(Copy)
+pub struct MetadataIndexRecord {
+    pub offset: u64
+    pub length: u64
+    pub name: [u8]
+}
+
+/// `SummaryOffset (0x0E)`: locates an opcode-grouped span inside the Summary section.
+@derive(Copy, Eq, Show)
+pub struct SummaryOffsetRecord {
+    pub group_opcode: u8
+    pub group_start: u64
+    pub group_length: u64
+}
+
+/// `DataEnd (0x0F)`: terminates the Data section and optionally carries `data_section_crc`.
+@derive(Copy, Eq, Show)
+pub struct DataEndRecord {
+    pub data_section_crc: u32
+}
+
+/// Discriminated union of all 15 official MCAP v0 records plus `Unknown` (private/future opcodes).
+@derive(Copy)
+pub enum Record {
+    Header(HeaderRecord)
+    Footer(FooterRecord)
+    Schema(SchemaRecord)
+    Channel(ChannelRecord)
+    Message(MessageRecord)
+    Chunk(ChunkRecord)
+    MessageIndex(MessageIndexRecord)
+    ChunkIndex(ChunkIndexRecord)
+    Attachment(AttachmentRecord)
+    AttachmentIndex(AttachmentIndexRecord)
+    Statistics(StatisticsRecord)
+    Metadata(MetadataRecord)
+    MetadataIndex(MetadataIndexRecord)
+    SummaryOffset(SummaryOffsetRecord)
+    DataEnd(DataEndRecord)
+    Unknown { pub opcode: u8, pub data: [u8] }
+}
+
+/// Returns the wire opcode of this parsed `Record`.
+pub fn Record.opcode(rec: Record) -> u8 {
+    match rec {
+        .Header(_) => OP_HEADER,
+        .Footer(_) => OP_FOOTER,
+        .Schema(_) => OP_SCHEMA,
+        .Channel(_) => OP_CHANNEL,
+        .Message(_) => OP_MESSAGE,
+        .Chunk(_) => OP_CHUNK,
+        .MessageIndex(_) => OP_MESSAGE_INDEX,
+        .ChunkIndex(_) => OP_CHUNK_INDEX,
+        .Attachment(_) => OP_ATTACHMENT,
+        .AttachmentIndex(_) => OP_ATTACHMENT_INDEX,
+        .Statistics(_) => OP_STATISTICS,
+        .Metadata(_) => OP_METADATA,
+        .MetadataIndex(_) => OP_METADATA_INDEX,
+        .SummaryOffset(_) => OP_SUMMARY_OFFSET,
+        .DataEnd(_) => OP_DATA_END,
+        .Unknown { opcode, .. } => opcode,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Individual Zero-Alloc Record Body Parsers
+// ---------------------------------------------------------------------------
+
+/// Parses a `Header (0x01)` record body.
+pub fn parse_header(body: [u8]) -> HeaderRecord fails { McapError } {
+    let profile: SliceAdvance = read_mcap_string(body, 0u64)?
+    let library: SliceAdvance = read_mcap_string(body, profile.next_pos)?
+    HeaderRecord { profile: profile.bytes, library: library.bytes }
+}
+
+/// Parses a `Footer (0x02)` record body.
+pub fn parse_footer(body: [u8]) -> FooterRecord fails { McapError } {
+    if body.len() < FOOTER_BODY_LEN {
+        fail .Truncated { needed: FOOTER_BODY_LEN, available: body.len() }
+    }
+    FooterRecord {
+        summary_start: std.bytes.load_u64_le(body, 0u64),
+        summary_offset_start: std.bytes.load_u64_le(body, 8u64),
+        summary_crc: std.bytes.load_u32_le(body, 16u64),
+    }
+}
+
+/// Parses a `Schema (0x03)` record body.
+pub fn parse_schema(body: [u8]) -> SchemaRecord fails { McapError } {
+    let id: u16 = read_u16_le(body, 0u64)?
+    let name: SliceAdvance = read_mcap_string(body, 2u64)?
+    let encoding: SliceAdvance = read_mcap_string(body, name.next_pos)?
+    let data_len: u64 = read_u32_le(body, encoding.next_pos)?.to_u64()
+    let data_start: u64 = encoding.next_pos + 4u64
+    let avail: u64 = body.len() - data_start
+    if data_len > avail {
+        fail .BadSchemaLength { declared: data_len, available: avail }
+    }
+    SchemaRecord {
+        id,
+        name: name.bytes,
+        encoding: encoding.bytes,
+        data: body[data_start..data_start + data_len],
+    }
+}
+
+/// Parses a `Channel (0x04)` record body, validating UTF-8 and unique keys in `metadata`.
+pub fn parse_channel(body: [u8]) -> ChannelRecord fails { McapError } {
+    let id: u16 = read_u16_le(body, 0u64)?
+    let schema_id: u16 = read_u16_le(body, 2u64)?
+    let topic: SliceAdvance = read_mcap_string(body, 4u64)?
+    let encoding: SliceAdvance = read_mcap_string(body, topic.next_pos)?
+    let map_len: u64 = read_u32_le(body, encoding.next_pos)?.to_u64()
+    let map_start: u64 = encoding.next_pos + 4u64
+    let avail: u64 = body.len() - map_start
+    if map_len > avail {
+        fail .InvalidMapLength { declared: map_len, available: avail }
+    }
+    let metadata_raw: [u8] = body[map_start..map_start + map_len]
+    validate_string_map(metadata_raw)?
+    ChannelRecord {
+        id,
+        schema_id,
+        topic: topic.bytes,
+        message_encoding: encoding.bytes,
+        metadata_raw,
+    }
+}
+
+/// Parses a `Message (0x05)` record body.
+@inline
+pub fn parse_message(body: [u8]) -> MessageRecord fails { McapError } {
+    if body.len() < MESSAGE_HEADER_LEN {
+        fail .Truncated { needed: MESSAGE_HEADER_LEN, available: body.len() }
+    }
+    MessageRecord {
+        channel_id: std.bytes.load_u16_le(body, 0u64),
+        sequence: std.bytes.load_u32_le(body, 2u64),
+        log_time: std.bytes.load_u64_le(body, 6u64),
+        publish_time: std.bytes.load_u64_le(body, 14u64),
+        data: body[MESSAGE_HEADER_LEN..body.len()],
+    }
+}
+
+/// Parses a `Chunk (0x06)` record body.
+pub fn parse_chunk(body: [u8]) -> ChunkRecord fails { McapError } {
+    // Fixed prefix before compression string: 8 + 8 + 8 + 4 = 28 bytes.
+    if body.len() < 28u64 {
+        fail .Truncated { needed: 28u64, available: body.len() }
+    }
+    let message_start_time: u64 = std.bytes.load_u64_le(body, 0u64)
+    let message_end_time: u64 = std.bytes.load_u64_le(body, 8u64)
+    let uncompressed_size: u64 = std.bytes.load_u64_le(body, 16u64)
+    let uncompressed_crc: u32 = std.bytes.load_u32_le(body, 24u64)
+    let comp: SliceAdvance = read_mcap_string(body, 28u64)?
+    let compressed_size: u64 = read_u64_le(body, comp.next_pos)?
+    let rec_start: u64 = comp.next_pos + 8u64
+    let avail: u64 = body.len() - rec_start
+    if compressed_size > avail {
+        fail .BadChunkLength { declared: compressed_size, available: avail }
+    }
+    ChunkRecord {
+        message_start_time,
+        message_end_time,
+        uncompressed_size,
+        uncompressed_crc,
+        compression: comp.bytes,
+        compressed_size,
+        records: body[rec_start..rec_start + compressed_size],
+    }
+}
+
+/// Parses a `MessageIndex (0x07)` record body.
+pub fn parse_message_index(body: [u8]) -> MessageIndexRecord fails { McapError } {
+    let channel_id: u16 = read_u16_le(body, 0u64)?
+    let arr_len: u64 = read_u32_le(body, 2u64)?.to_u64()
+    let arr_start: u64 = 6u64
+    let avail: u64 = body.len() - arr_start
+    if arr_len > avail || (arr_len % MESSAGE_INDEX_ENTRY_LEN != 0u64) {
+        fail .InvalidArrayLength { declared: arr_len, available: avail }
+    }
+    MessageIndexRecord {
+        channel_id,
+        entries_raw: body[arr_start..arr_start + arr_len],
+    }
+}
+
+/// Parses a `ChunkIndex (0x08)` record body.
+pub fn parse_chunk_index(body: [u8]) -> ChunkIndexRecord fails { McapError } {
+    if body.len() < 36u64 {
+        fail .Truncated { needed: 36u64, available: body.len() }
+    }
+    let message_start_time: u64 = std.bytes.load_u64_le(body, 0u64)
+    let message_end_time: u64 = std.bytes.load_u64_le(body, 8u64)
+    let chunk_start_offset: u64 = std.bytes.load_u64_le(body, 16u64)
+    let chunk_length: u64 = std.bytes.load_u64_le(body, 24u64)
+    let map_len: u64 = std.bytes.load_u32_le(body, 32u64).to_u64()
+    let map_start: u64 = 36u64
+    let avail: u64 = body.len() - map_start
+    if map_len > avail {
+        fail .InvalidMapLength { declared: map_len, available: avail }
+    }
+    let mio_raw: [u8] = body[map_start..map_start + map_len]
+    validate_u16_u64_map(mio_raw)?
+    let pos: u64 = map_start + map_len
+    let message_index_length: u64 = read_u64_le(body, pos)?
+    let comp: SliceAdvance = read_mcap_string(body, pos + 8u64)?
+    let compressed_size: u64 = read_u64_le(body, comp.next_pos)?
+    let uncompressed_size: u64 = read_u64_le(body, comp.next_pos + 8u64)?
+    ChunkIndexRecord {
+        message_start_time,
+        message_end_time,
+        chunk_start_offset,
+        chunk_length,
+        message_index_offsets_raw: mio_raw,
+        message_index_length,
+        compression: comp.bytes,
+        compressed_size,
+        uncompressed_size,
+    }
+}
+
+/// Parses an `Attachment (0x09)` record body, optionally verifying its trailing IEEE CRC-32.
+pub fn parse_attachment_with_crc(body: [u8], check_crc: bool) -> AttachmentRecord fails { McapError } {
+    if body.len() < 16u64 {
+        fail .Truncated { needed: 16u64, available: body.len() }
+    }
+    let log_time: u64 = std.bytes.load_u64_le(body, 0u64)
+    let create_time: u64 = std.bytes.load_u64_le(body, 8u64)
+    let name: SliceAdvance = read_mcap_string(body, 16u64)?
+    let media_type: SliceAdvance = read_mcap_string(body, name.next_pos)?
+    let data_len: u64 = read_u64_le(body, media_type.next_pos)?
+    let data_start: u64 = media_type.next_pos + 8u64
+    let avail: u64 = body.len() - data_start
+    if avail < 4u64 {
+        fail .Truncated { needed: 4u64, available: avail }
+    }
+    let max_data: u64 = avail - 4u64
+    if data_len > max_data {
+        fail .BadAttachmentLength { declared: data_len, available: max_data }
+    }
+    let data_end: u64 = data_start + data_len
+    let crc: u32 = std.bytes.load_u32_le(body, data_end)
+    let att: AttachmentRecord = AttachmentRecord {
+        log_time,
+        create_time,
+        name: name.bytes,
+        media_type: media_type.bytes,
+        data: body[data_start..data_end],
+        crc,
+        crc_covered: body[0u64..data_end],
+    }
+    if check_crc {
+        att.verify_crc()?
+    }
+    att
+}
+
+/// Parses an `Attachment (0x09)` record body and verifies its IEEE CRC-32 if non-zero.
+@inline
+pub fn parse_attachment(body: [u8]) -> AttachmentRecord fails { McapError } {
+    parse_attachment_with_crc(body, true)?
+}
+
+/// Parses an `AttachmentIndex (0x0A)` record body.
+pub fn parse_attachment_index(body: [u8]) -> AttachmentIndexRecord fails { McapError } {
+    if body.len() < 40u64 {
+        fail .Truncated { needed: 40u64, available: body.len() }
+    }
+    let offset: u64 = std.bytes.load_u64_le(body, 0u64)
+    let length: u64 = std.bytes.load_u64_le(body, 8u64)
+    let log_time: u64 = std.bytes.load_u64_le(body, 16u64)
+    let create_time: u64 = std.bytes.load_u64_le(body, 24u64)
+    let data_size: u64 = std.bytes.load_u64_le(body, 32u64)
+    let name: SliceAdvance = read_mcap_string(body, 40u64)?
+    let media_type: SliceAdvance = read_mcap_string(body, name.next_pos)?
+    AttachmentIndexRecord {
+        offset,
+        length,
+        log_time,
+        create_time,
+        data_size,
+        name: name.bytes,
+        media_type: media_type.bytes,
+    }
+}
+
+/// Parses a `Statistics (0x0B)` record body.
+pub fn parse_statistics(body: [u8]) -> StatisticsRecord fails { McapError } {
+    // 8 + 2 + 4 + 4 + 4 + 4 + 8 + 8 + 4 = 46 bytes minimum.
+    if body.len() < 46u64 {
+        fail .Truncated { needed: 46u64, available: body.len() }
+    }
+    let message_count: u64 = std.bytes.load_u64_le(body, 0u64)
+    let schema_count: u16 = std.bytes.load_u16_le(body, 8u64)
+    let channel_count: u32 = std.bytes.load_u32_le(body, 10u64)
+    let attachment_count: u32 = std.bytes.load_u32_le(body, 14u64)
+    let metadata_count: u32 = std.bytes.load_u32_le(body, 18u64)
+    let chunk_count: u32 = std.bytes.load_u32_le(body, 22u64)
+    let message_start_time: u64 = std.bytes.load_u64_le(body, 26u64)
+    let message_end_time: u64 = std.bytes.load_u64_le(body, 34u64)
+    let map_len: u64 = std.bytes.load_u32_le(body, 42u64).to_u64()
+    let map_start: u64 = 46u64
+    let avail: u64 = body.len() - map_start
+    if map_len > avail {
+        fail .InvalidMapLength { declared: map_len, available: avail }
+    }
+    let cmc_raw: [u8] = body[map_start..map_start + map_len]
+    validate_u16_u64_map(cmc_raw)?
+    StatisticsRecord {
+        message_count,
+        schema_count,
+        channel_count,
+        attachment_count,
+        metadata_count,
+        chunk_count,
+        message_start_time,
+        message_end_time,
+        channel_message_counts_raw: cmc_raw,
+    }
+}
+
+/// Parses a `Metadata (0x0C)` record body.
+pub fn parse_metadata(body: [u8]) -> MetadataRecord fails { McapError } {
+    let name: SliceAdvance = read_mcap_string(body, 0u64)?
+    let map_len: u64 = read_u32_le(body, name.next_pos)?.to_u64()
+    let map_start: u64 = name.next_pos + 4u64
+    let avail: u64 = body.len() - map_start
+    if map_len > avail {
+        fail .InvalidMapLength { declared: map_len, available: avail }
+    }
+    let metadata_raw: [u8] = body[map_start..map_start + map_len]
+    validate_string_map(metadata_raw)?
+    MetadataRecord {
+        name: name.bytes,
+        metadata_raw,
+    }
+}
+
+/// Parses a `MetadataIndex (0x0D)` record body.
+pub fn parse_metadata_index(body: [u8]) -> MetadataIndexRecord fails { McapError } {
+    if body.len() < 16u64 {
+        fail .Truncated { needed: 16u64, available: body.len() }
+    }
+    let offset: u64 = std.bytes.load_u64_le(body, 0u64)
+    let length: u64 = std.bytes.load_u64_le(body, 8u64)
+    let name: SliceAdvance = read_mcap_string(body, 16u64)?
+    MetadataIndexRecord {
+        offset,
+        length,
+        name: name.bytes,
+    }
+}
+
+/// Parses a `SummaryOffset (0x0E)` record body.
+pub fn parse_summary_offset(body: [u8]) -> SummaryOffsetRecord fails { McapError } {
+    if body.len() < SUMMARY_OFFSET_BODY_LEN {
+        fail .Truncated { needed: SUMMARY_OFFSET_BODY_LEN, available: body.len() }
+    }
+    SummaryOffsetRecord {
+        group_opcode: body[0u64],
+        group_start: std.bytes.load_u64_le(body, 1u64),
+        group_length: std.bytes.load_u64_le(body, 9u64),
+    }
+}
+
+/// Parses a `DataEnd (0x0F)` record body.
+pub fn parse_data_end(body: [u8]) -> DataEndRecord fails { McapError } {
+    if body.len() < DATA_END_BODY_LEN {
+        fail .Truncated { needed: DATA_END_BODY_LEN, available: body.len() }
+    }
+    DataEndRecord {
+        data_section_crc: std.bytes.load_u32_le(body, 0u64),
+    }
+}
+
+/// Parses any MCAP v0 record given its `opcode` and `body` slice (zero-alloc).
+///
+/// Validates `Attachment` CRC when non-zero; rejects reserved opcode `0x00`;
+/// returns `Record.Unknown` for opcodes `0x10..=0xFF` (including private `0x80..=0xFF`).
+pub fn parse_record(opcode: u8, body: [u8]) -> Record fails { McapError } {
+    if opcode == 0x00u8 {
+        fail .InvalidOpcode { opcode }
+    } else if opcode == OP_HEADER {
+        .Header(parse_header(body)?)
+    } else if opcode == OP_FOOTER {
+        .Footer(parse_footer(body)?)
+    } else if opcode == OP_SCHEMA {
+        .Schema(parse_schema(body)?)
+    } else if opcode == OP_CHANNEL {
+        .Channel(parse_channel(body)?)
+    } else if opcode == OP_MESSAGE {
+        .Message(parse_message(body)?)
+    } else if opcode == OP_CHUNK {
+        .Chunk(parse_chunk(body)?)
+    } else if opcode == OP_MESSAGE_INDEX {
+        .MessageIndex(parse_message_index(body)?)
+    } else if opcode == OP_CHUNK_INDEX {
+        .ChunkIndex(parse_chunk_index(body)?)
+    } else if opcode == OP_ATTACHMENT {
+        .Attachment(parse_attachment(body)?)
+    } else if opcode == OP_ATTACHMENT_INDEX {
+        .AttachmentIndex(parse_attachment_index(body)?)
+    } else if opcode == OP_STATISTICS {
+        .Statistics(parse_statistics(body)?)
+    } else if opcode == OP_METADATA {
+        .Metadata(parse_metadata(body)?)
+    } else if opcode == OP_METADATA_INDEX {
+        .MetadataIndex(parse_metadata_index(body)?)
+    } else if opcode == OP_SUMMARY_OFFSET {
+        .SummaryOffset(parse_summary_offset(body)?)
+    } else if opcode == OP_DATA_END {
+        .DataEnd(parse_data_end(body)?)
+    } else {
+        .Unknown { opcode, data: body }
+    }
+}

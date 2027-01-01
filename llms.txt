@@ -1,0 +1,27 @@
+# mcap-robotics (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) zero-alloc Foxglove MCAP v0 robotics/ROS2 sensor-log container codec: all 15 opcodes, slicing-by-4 CRC-32, pure-Blood LZ4 Frame, O(1) Summary & McapWriter
+
+- Version: v0.1.0
+- Package name: mcap_robotics
+- Install: `blood pkg add github:Blood-Libs/mcap-robotics@v0.1.0 --name mcap_robotics`
+- License: MIT
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Compression & Archives
+- Repository: https://github.com/Blood-Libs/mcap-robotics
+- Docs: https://blood-libs.github.io/mcap-robotics/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 0.273 ms vs Rust 0.247 ms (0.90x Rust/Blood)
+- WASM32: Blood 0.288 ms vs Rust 0.374 ms
+- Native ELF: Blood 158.5 KiB vs Rust 410.2 KiB (-61%)
+- Peak RSS: Blood 1880 KiB vs Rust 2180 KiB (-14%)
+
+## Modules (6 source files, 5806 LOC, 42 pub fn)
+- `crc.blood` (261 LOC, 2 pub fn, 2 pub types)
+- `error.blood` (388 LOC, 15 pub fn, 32 pub types)
+- `lz4.blood` (413 LOC, 4 pub fn, 15 pub types)
+- `reader.blood` (984 LOC, 0 pub fn, 12 pub types)
+- `records.blood` (1050 LOC, 21 pub fn, 26 pub types)
+- `writer.blood` (973 LOC, 0 pub fn, 3 pub types)
